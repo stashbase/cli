@@ -322,6 +322,24 @@ async fn certificate_when_ready(
     })?
 }
 
+/// After a Ctrl+C, stops the spinner and erases its line, so no `⠇ Waiting...^C` is left behind.
+/// The Ctrl+C handler has already moved to a new line, so the spinner's line is the one above.
+/// Call it before printing anything about the Ctrl+C, which it would otherwise erase.
+fn clear_spinner_after_ctrl_c(spinner: &mut Option<crate::utils::spinner::Spinner>) {
+    if !virtual_machines::aborted() {
+        return;
+    }
+    if let Some(mut spinner) = spinner.take() {
+        spinner.clear();
+        if std::io::stderr().is_terminal() {
+            use std::io::Write;
+            let mut err = std::io::stderr();
+            let _ = err.write_all(b"\x1b[1A\r\x1b[2K");
+            let _ = err.flush();
+        }
+    }
+}
+
 /// Follows a machine that is still being created until it is running and ready (about a
 /// minute, at most four), or returns it as is when it already is.
 async fn wait_until_created(api_key: &str, created: Machine, json: bool) -> Result<Machine> {
@@ -379,19 +397,8 @@ async fn create_machine(
     let mut spinner =
         (!silent && !json).then(|| new_spinner("Creating the virtual machine...", Streams::Stderr));
     let created = virtual_machines::create(api_key, location, name, json).await;
-    // After a Ctrl+C the spinner goes before the warning below. The Ctrl+C handler has already
-    // moved to a new line, so the spinner's own line (`⠇ Creating...^C`) is the one above.
-    if virtual_machines::aborted() {
-        if let Some(mut spinner) = spinner.take() {
-            spinner.clear();
-            if std::io::stderr().is_terminal() {
-                use std::io::Write;
-                let mut err = std::io::stderr();
-                let _ = err.write_all(b"\x1b[1A\r\x1b[2K");
-                let _ = err.flush();
-            }
-        }
-    }
+    // After a Ctrl+C the spinner goes before the warning below.
+    clear_spinner_after_ctrl_c(&mut spinner);
     let mut result = created.map_err(|error| {
             // A lost answer or a Ctrl+C mid-request: the server may have recorded the machine
             // anyway, and a blind retry could make a second one. On a Ctrl+C the CLI prints only
@@ -479,10 +486,12 @@ async fn create(
     }
     // Auto-suspend is set first, so a wait that times out still leaves the machine as asked.
     if wait {
-        let spinner = (!silent && !json)
+        let mut spinner = (!silent && !json)
             .then(|| new_spinner("Waiting for the machine to be ready...", Streams::Stderr));
-        machine = wait_until_created(api_key, machine, json).await?;
+        let ready = wait_until_created(api_key, machine, json).await;
+        clear_spinner_after_ctrl_c(&mut spinner);
         drop(spinner);
+        machine = ready?;
     }
     if json {
         println!("{}", get_formatted_json_string(&machine, true)?);
