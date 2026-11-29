@@ -1092,3 +1092,51 @@ fn a_refusal_while_waiting_for_a_vm_stops_the_wait() {
         "the wait went on"
     );
 }
+
+/// `vms create --wait` follows the new machine until it is running and returns
+/// it then, not while it is still being created.
+#[test]
+fn vms_create_with_wait_returns_the_machine_once_it_is_running() {
+    let id = "0b9f7c4e-6a3d-4f1e-9c2b-5d8e7f6a1b2c";
+    let json = |status: &str, body: String| {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let Some(url) = fake_api(vec![
+        json(
+            "201 Created",
+            format!(r#"{{"data":{{"id":"{id}","state":"creating"}}}}"#),
+        ),
+        json(
+            "200 OK",
+            format!(r#"{{"data":[{{"id":"{id}","state":"running","ready":true}}]}}"#),
+        ),
+    ]) else {
+        eprintln!("skipping: cannot bind a loopback port here");
+        return;
+    };
+    let project = Project::new();
+
+    let out = project
+        .command(
+            &[
+                "vms",
+                "create",
+                "--location",
+                "eu",
+                "--wait",
+                "--json",
+                "--api-key",
+                "k",
+            ],
+            &url,
+        )
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let machine: Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    assert_eq!(machine["state"], "running", "{machine}");
+}

@@ -116,6 +116,7 @@ async fn run_command(
                 args.location.as_deref(),
                 args.name.as_deref(),
                 args.autosuspend == "on",
+                args.wait,
                 json,
                 silent,
             )
@@ -321,6 +322,46 @@ async fn certificate_when_ready(
     })?
 }
 
+/// Follows a machine that is still being created until it is running and ready (about a
+/// minute, at most four), or returns it as is when it already is.
+async fn wait_until_created(api_key: &str, created: Machine, json: bool) -> Result<Machine> {
+    if !(created.state == "creating"
+        || (created.state == "running" && created.ready == Some(false)))
+    {
+        return Ok(created);
+    }
+    let id = created.id.clone();
+    timeout(Duration::from_secs(240), async {
+        loop {
+            virtual_machines::pause(Duration::from_secs(3), json).await?;
+            let machines = match virtual_machines::list(api_key, json).await {
+                Ok(machines) => machines,
+                // A dropped request or a server hiccup is retried; a refusal such
+                // as a revoked key ends the wait at once.
+                Err(error) if virtual_machines::is_transient(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            match machines.into_iter().find(|m| m.id == id) {
+                Some(m) if m.state == "creating" => continue,
+                Some(m) if m.state == "running" && m.ready != Some(false) => {
+                    return Ok(m);
+                }
+                Some(m) if m.state == "running" => continue,
+                Some(m) => bail!(
+                    "The machine could not be created ({}). Delete it with `stashbase vms delete {id}` and try again.",
+                    m.error.unwrap_or(m.state)
+                ),
+                None => continue,
+            }
+        }
+    })
+    .await
+    .with_context(|| {
+        format!("Timed out waiting for virtual machine {id} to become ready. Check its status with `stashbase vms info {id}`.")
+    })
+    .and_then(|result| result)
+}
+
 /// Creates a machine reached only with certificates (no login key). The server answers once the machine is recorded
 /// and keeps creating it in the cloud (about a minute); with `wait`, this follows it until it is
 /// running (`connect` needs that), otherwise it returns the machine while it is being created.
@@ -389,41 +430,8 @@ async fn create_machine(
             }
         });
     if wait {
-        if let Ok(created) = &result {
-            if created.state == "creating"
-                || (created.state == "running" && created.ready == Some(false))
-            {
-                let id = created.id.clone();
-                result = timeout(Duration::from_secs(240), async {
-                    loop {
-                        virtual_machines::pause(Duration::from_secs(3), json).await?;
-                        let machines = match virtual_machines::list(api_key, json).await {
-                            Ok(machines) => machines,
-                            // A dropped request or a server hiccup is retried; a refusal such
-                            // as a revoked key ends the wait at once.
-                            Err(error) if virtual_machines::is_transient(&error) => continue,
-                            Err(error) => return Err(error),
-                        };
-                        match machines.into_iter().find(|m| m.id == id) {
-                            Some(m) if m.state == "creating" => continue,
-                            Some(m) if m.state == "running" && m.ready != Some(false) => {
-                                return Ok(m);
-                            }
-                            Some(m) if m.state == "running" => continue,
-                            Some(m) => bail!(
-                                "The machine could not be created ({}). Delete it with `stashbase vms delete {id}` and try again.",
-                                m.error.unwrap_or(m.state)
-                            ),
-                            None => continue,
-                        }
-                    }
-                })
-                .await
-                .with_context(|| {
-                    format!("Timed out waiting for virtual machine {id} to become ready. Check its status with `stashbase vms info {id}`.")
-                })
-                .and_then(|result| result);
-            }
+        if let Ok(created) = result {
+            result = wait_until_created(api_key, created, json).await;
         }
     }
     if let Some(mut spinner) = spinner.take() {
@@ -437,6 +445,7 @@ async fn create(
     location: Option<&str>,
     name: Option<&str>,
     autosuspend: bool,
+    wait: bool,
     json: bool,
     silent: bool,
 ) -> Result<()> {
@@ -468,8 +477,20 @@ async fn create(
                 )
             })?;
     }
+    // Auto-suspend is set first, so a wait that times out still leaves the machine as asked.
+    if wait {
+        let spinner = (!silent && !json)
+            .then(|| new_spinner("Waiting for the machine to be ready...", Streams::Stderr));
+        machine = wait_until_created(api_key, machine, json).await?;
+        drop(spinner);
+    }
     if json {
         println!("{}", get_formatted_json_string(&machine, true)?);
+    } else if wait && !silent {
+        println!(
+            "Virtual machine {} is ready. Connect with `stashbase vms connect {}`.",
+            machine.id, machine.id
+        );
     } else if !silent {
         println!(
             "Virtual machine {} is being created; it is usually ready in about a minute.",

@@ -38,7 +38,7 @@ pub enum VirtualMachineSubcommand {
 
 #[derive(Debug, Args)]
 #[command(
-    override_usage = "vms create [--location <us|eu|asia>] [--name <NAME>] [--autosuspend <on|off>]"
+    override_usage = "vms create [--location <us|eu|asia>] [--name <NAME>] [--autosuspend <on|off>] [--wait]"
 )]
 pub struct VirtualMachineCreate {
     /// A name for the machine (up to 40 letters, numbers, spaces, dots, dashes or underscores).
@@ -57,6 +57,11 @@ pub struct VirtualMachineCreate {
     /// later with `stashbase vms autosuspend <ID> on|off`.
     #[arg(long, value_name = "on|off", value_parser = ["on", "off"], default_value = "on")]
     pub autosuspend: String,
+
+    /// Wait until the machine is running and ready (usually about a minute, at most four) before
+    /// returning it. Without it, create returns as soon as the machine is recorded.
+    #[arg(long)]
+    pub wait: bool,
 }
 
 #[derive(Debug, Args)]
