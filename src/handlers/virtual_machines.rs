@@ -73,6 +73,46 @@ fn parse_json_document(text: &str) -> Option<serde_json::Value> {
         .filter(serde_json::Value::is_object)
 }
 
+/// A CLI error with a code in the API's `category.specific_name` form, so `--json` reports it
+/// the way the API reports its own. Prints only its message.
+#[derive(Debug)]
+struct CodedError {
+    code: &'static str,
+    message: String,
+}
+
+impl std::fmt::Display for CodedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CodedError {}
+
+fn coded(code: &'static str, message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(CodedError {
+        code,
+        message: message.into(),
+    })
+}
+
+/// Input the command cannot run with (a missing flag, an invalid ID or path).
+fn invalid_input(message: impl Into<String>) -> anyhow::Error {
+    coded("validation.invalid_input", message)
+}
+
+/// A wait that ran out while the machine was still getting ready; the API answers the same
+/// situation with this code.
+fn not_ready(message: impl Into<String>) -> anyhow::Error {
+    coded("conflict.virtual_machine_not_ready", message)
+}
+
+/// A machine that ended up in a state the command cannot continue from (creating or starting
+/// failed).
+fn invalid_state(message: impl Into<String>) -> anyhow::Error {
+    coded("conflict.invalid_virtual_machine_state", message)
+}
+
 /// `--json` prints one JSON document per error. An API error already is one; anything else
 /// (a local check, or a message added on top of an API error) becomes one, with the API's own
 /// document kept under `details`.
@@ -90,8 +130,25 @@ fn json_error(error: anyhow::Error) -> anyhow::Error {
             None => text.push(message),
         }
     }
+    // The outermost CLI code wins; else the API's own code (the CLI only explained it);
+    // else a local failure.
+    let code = error
+        .chain()
+        .find_map(|cause| {
+            cause
+                .downcast_ref::<CodedError>()
+                .map(|coded| coded.code.to_owned())
+        })
+        .or_else(|| {
+            details
+                .as_ref()
+                .and_then(|document| document.pointer("/error/code"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "internal.error".to_owned());
     let output = OutputError::Generic(GenericOutputError {
-        code: Some("vm.error".to_owned()),
+        code: Some(code),
         message: text.join(": "),
         status: None,
         hint: None,
@@ -227,7 +284,9 @@ fn machine_uuid(id: &str) -> Result<uuid::Uuid> {
             return Ok(uuid::Uuid::from_u128(value));
         }
     }
-    bail!("'{id}' is not a virtual machine id. Use a vm_ ID from `stashbase vms list`.")
+    Err(invalid_input(format!(
+        "'{id}' is not a virtual machine id. Use a vm_ ID from `stashbase vms list`."
+    )))
 }
 
 fn validate_id(id: &str) -> Result<()> {
@@ -317,8 +376,8 @@ async fn certificate_when_ready(
     if let Some(mut spinner) = spinner {
         spinner.clear();
     }
-    result.with_context(|| {
-        format!("Virtual machine {id} has not reported its host key yet, so no SSH certificate could be issued. It is probably still starting; try again in a minute.")
+    result.map_err(|_| {
+        not_ready(format!("Virtual machine {id} has not reported its host key yet, so no SSH certificate could be issued. It is probably still starting; try again in a minute."))
     })?
 }
 
@@ -365,17 +424,19 @@ async fn wait_until_created(api_key: &str, created: Machine, json: bool) -> Resu
                     return Ok(m);
                 }
                 Some(m) if m.state == "running" => continue,
-                Some(m) => bail!(
-                    "The machine could not be created ({}). Delete it with `stashbase vms delete {id}` and try again.",
-                    m.error.unwrap_or(m.state)
-                ),
+                Some(m) => {
+                    return Err(invalid_state(format!(
+                        "The machine could not be created ({}). Delete it with `stashbase vms delete {id}` and try again.",
+                        m.error.unwrap_or(m.state)
+                    )))
+                }
                 None => continue,
             }
         }
     })
     .await
-    .with_context(|| {
-        format!("Timed out waiting for virtual machine {id} to become ready. Check its status with `stashbase vms info {id}`.")
+    .map_err(|_| {
+        not_ready(format!("Timed out waiting for virtual machine {id} to become ready. Check its status with `stashbase vms info {id}`."))
     })
     .and_then(|result| result)
 }
@@ -412,7 +473,7 @@ async fn create_machine(
                 // returned as already reported, so a Ctrl+C (exit 130) does not replace it with
                 // the plain "Request aborted".
                 let output = OutputError::Generic(GenericOutputError {
-                    code: Some("vm.create_unconfirmed".to_owned()),
+                    code: Some("request.outcome_unknown".to_owned()),
                     message: UNCONFIRMED.to_owned(),
                     status: None,
                     hint: None,
@@ -458,7 +519,7 @@ async fn create(
 ) -> Result<()> {
     let interactive = !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     if location.is_none() && !interactive {
-        bail!("Pass --location us, eu or asia.");
+        return Err(invalid_input("Pass --location us, eu or asia.".to_string()));
     }
     let location = region(api_key, location, json).await?;
     // The name is optional: asked for in a terminal (Enter skips it), never required in scripts.
@@ -946,10 +1007,10 @@ async fn pick_or_create(
         return Ok(only.id.clone());
     }
     if json || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        bail!(
+        return Err(invalid_input(
             "Pass a machine ID, or run in a terminal to pick a machine. \
-             List machines with `stashbase vms list`."
-        );
+             List machines with `stashbase vms list`.",
+        ));
     }
     if usable.is_empty() {
         if !silent {
@@ -1045,10 +1106,12 @@ async fn wait_until_running(api_key: &str, id: &str, json: bool) -> Result<Machi
                     Some(m) if m.state == "running" && m.ready != Some(false) => return Ok(m),
                     Some(m) if m.state == "running" => {}
                     Some(m) if matches!(m.state.as_str(), "creating" | "resuming") => {}
-                    Some(m) => bail!(
-                        "Virtual machine {id} did not start ({}). Try `stashbase vms start {id}` again.",
-                        m.error.unwrap_or(m.state)
-                    ),
+                    Some(m) => {
+                        return Err(invalid_state(format!(
+                            "Virtual machine {id} did not start ({}). Try `stashbase vms start {id}` again.",
+                            m.error.unwrap_or(m.state)
+                        )))
+                    }
                     None => return Err(virtual_machines::not_found(json)),
                 }
             }
@@ -1056,7 +1119,7 @@ async fn wait_until_running(api_key: &str, id: &str, json: bool) -> Result<Machi
         }
     })
     .await
-    .with_context(|| format!("Virtual machine {id} is still starting; try connecting again shortly."))?
+    .map_err(|_| not_ready(format!("Virtual machine {id} is still starting; try connecting again shortly.")))?
 }
 
 /// Follows a machine that is suspending or stopping until it has (a suspend takes about 95 s).
@@ -1084,8 +1147,10 @@ async fn wait_until_settled(api_key: &str, id: &str, json: bool) -> Result<Machi
         }
     })
     .await
-    .with_context(|| {
-        format!("Virtual machine {id} is still stopping; try connecting again shortly.")
+    .map_err(|_| {
+        not_ready(format!(
+            "Virtual machine {id} is still stopping; try connecting again shortly."
+        ))
     })?
 }
 
@@ -1278,10 +1343,10 @@ fn check_ssh_args(ssh_args: &[String]) -> Result<()> {
                     && value.bytes().all(|byte| byte.is_ascii_digit())
             });
         if !flag && !keepalive {
-            bail!(
+            return Err(invalid_input(format!(
                 "`--ssh-arg={arg}` is not supported. Allowed: -v, -vv, -vvv, -q, -C, -4, -6, \
                  -oServerAliveInterval=<seconds> and -oServerAliveCountMax=<count>."
-            );
+            )));
         }
     }
     Ok(())
@@ -1490,9 +1555,15 @@ async fn pick_existing(api_key: &str, json: bool) -> Result<String> {
         .filter(|m| !matches!(m.state.as_str(), "deleted" | "deleting"))
         .collect();
     match machines.as_slice() {
-        [] => bail!("You have no virtual machines. Create one with `stashbase vms create`."),
+        [] => Err(coded(
+            "resource.virtual_machine_not_found",
+            "You have no virtual machines. Create one with `stashbase vms create`.",
+        )),
         _ if json || !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() => {
-            bail!("Name the machine as `ID:path`. List machines with `stashbase vms list`.")
+            Err(invalid_input(
+                "Name the machine as `ID:path`. List machines with `stashbase vms list`."
+                    .to_string(),
+            ))
         }
         _ => {
             let labels = machines
@@ -1521,10 +1592,16 @@ async fn cp(
         (Some((id, path)), None) => (id, path, false),
         (None, Some((id, path))) => (id, path, true),
         (Some(_), Some(_)) => {
-            bail!("Copy between this computer and one machine: only one side can be `ID:path`.")
+            return Err(invalid_input(
+                "Copy between this computer and one machine: only one side can be `ID:path`."
+                    .to_string(),
+            ))
         }
         (None, None) => {
-            bail!("Name the machine side as `ID:path` or `:path`, for example `:notes.md`.")
+            return Err(invalid_input(
+                "Name the machine side as `ID:path` or `:path`, for example `:notes.md`."
+                    .to_string(),
+            ))
         }
     };
     let id = match id {
@@ -1746,7 +1823,10 @@ async fn delete(api_key: &str, id: &str, yes: bool, json: bool, silent: bool) ->
         let interactive =
             !json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
         if !interactive {
-            bail!("Deleting a machine loses all its files. Pass --yes to delete without a prompt.");
+            return Err(invalid_input(
+                "Deleting a machine loses all its files. Pass --yes to delete without a prompt."
+                    .to_string(),
+            ));
         }
         eprintln!(
             "This permanently deletes virtual machine {id}, its disk and any saved snapshot. Files on it cannot be recovered."
@@ -1781,7 +1861,9 @@ mod tests {
         can_prepare_ssh, check_ssh_args, connection_args, load_or_create_key, local_operand,
         machine_key_dir, remove_sessions_older_than, split_remote, SshTarget,
     };
-    use super::{error_text, exit_code_of, json_error, remote_parent, scp_host};
+    use super::{
+        error_text, exit_code_of, invalid_input, json_error, not_ready, remote_parent, scp_host,
+    };
     use crate::cmd::virtual_machines::PortForward;
     use std::{path::PathBuf, time::Duration};
 
@@ -2017,7 +2099,7 @@ mod tests {
     fn json_errors_from_local_checks_become_one_document() {
         let document = json_of(json_error(anyhow::anyhow!("Pass --location.")));
         let text = document.to_string();
-        assert!(text.contains("vm.error"), "{text}");
+        assert!(text.contains("internal.error"), "{text}");
         assert!(text.contains("Pass --location."), "{text}");
         assert!(!text.contains("details"), "{text}");
     }
@@ -2027,7 +2109,8 @@ mod tests {
         let error = anyhow::anyhow!(api_document()).context("Turning auto-suspend off failed.");
         let document = json_of(json_error(error));
         let text = document.to_string();
-        assert!(text.contains("vm.error"), "{text}");
+        // The API's own code: the CLI only explained the error.
+        assert_eq!(document["error"]["code"], "conflict", "{text}");
         assert!(text.contains("Turning auto-suspend off failed."), "{text}");
         assert!(!text.contains("Caused by"), "{text}");
         let details = document
@@ -2035,6 +2118,24 @@ mod tests {
             .or_else(|| document.get("details"))
             .expect("details");
         assert_eq!(details["error"]["code"], "conflict");
+    }
+
+    #[test]
+    fn json_errors_carry_the_cli_code_where_one_was_given() {
+        let document = json_of(json_error(invalid_input("Pass --location us, eu or asia.")));
+        assert_eq!(document["error"]["code"], "validation.invalid_input");
+        assert_eq!(
+            document["error"]["message"],
+            "Pass --location us, eu or asia."
+        );
+
+        let document = json_of(json_error(not_ready(
+            "Virtual machine vm_x is still starting.",
+        )));
+        assert_eq!(
+            document["error"]["code"],
+            "conflict.virtual_machine_not_ready"
+        );
     }
 
     #[test]
