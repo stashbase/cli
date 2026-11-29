@@ -337,9 +337,21 @@ async fn create_machine(
     // on the first connect, so creating needs no local SSH tools.
     let mut spinner =
         (!silent && !json).then(|| new_spinner("Creating the virtual machine...", Streams::Stderr));
-    let mut result = virtual_machines::create(api_key, location, name, json)
-        .await
-        .map_err(|error| {
+    let created = virtual_machines::create(api_key, location, name, json).await;
+    // After a Ctrl+C the spinner goes before the warning below. The Ctrl+C handler has already
+    // moved to a new line, so the spinner's own line (`⠇ Creating...^C`) is the one above.
+    if virtual_machines::aborted() {
+        if let Some(mut spinner) = spinner.take() {
+            spinner.clear();
+            if std::io::stderr().is_terminal() {
+                use std::io::Write;
+                let mut err = std::io::stderr();
+                let _ = err.write_all(b"\x1b[1A\r\x1b[2K");
+                let _ = err.flush();
+            }
+        }
+    }
+    let mut result = created.map_err(|error| {
             // A lost answer or a Ctrl+C mid-request: the server may have recorded the machine
             // anyway, and a blind retry could make a second one. On a Ctrl+C the CLI prints only
             // "Request aborted", so the warning is printed here. `--json` keeps its one document.
