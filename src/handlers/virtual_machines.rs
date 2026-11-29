@@ -11,7 +11,10 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 
-use crate::models::api_client::{GenericOutputError, OutputError};
+use crate::models::{
+    api_client::{GenericOutputError, OutputError},
+    validation::{InputValidationError, VirtualMachineInputValidationError},
+};
 use directories::ProjectDirs;
 use tabled::Tabled;
 use tokio::time::{sleep, timeout};
@@ -117,6 +120,16 @@ fn invalid_state(message: impl Into<String>) -> anyhow::Error {
 /// (a local check, or a message added on top of an API error) becomes one, with the API's own
 /// document kept under `details`.
 fn json_error(error: anyhow::Error) -> anyhow::Error {
+    // Input validation errors keep the shape every other command gives them.
+    let error = match error.downcast::<InputValidationError>() {
+        Ok(validation) => {
+            return match validation.format_error_output(true) {
+                Ok(document) => anyhow::anyhow!(document),
+                Err(error) => error.into(),
+            }
+        }
+        Err(error) => error,
+    };
     let messages = error_messages(&error);
     if messages.len() == 1 && parse_json_document(&messages[0]).is_some() {
         return error;
@@ -284,8 +297,8 @@ fn machine_uuid(id: &str) -> Result<uuid::Uuid> {
             return Ok(uuid::Uuid::from_u128(value));
         }
     }
-    Err(invalid_input(format!(
-        "'{id}' is not a virtual machine id. Use a vm_ ID from `stashbase vms list`."
+    Err(anyhow::anyhow!(InputValidationError::VirtualMachine(
+        VirtualMachineInputValidationError::InvalidId
     )))
 }
 
@@ -2136,6 +2149,18 @@ mod tests {
             document["error"]["code"],
             "conflict.virtual_machine_not_ready"
         );
+    }
+
+    #[test]
+    fn invalid_ids_are_input_validation_errors_like_other_ids() {
+        let error = super::machine_uuid("not an id!").unwrap_err();
+        let document = json_of(json_error(error));
+        assert_eq!(
+            document["error"]["type"], "input_validation_error",
+            "{document}"
+        );
+        assert_eq!(document["error"]["message"], "Invalid virtual machine ID.");
+        assert!(document["error"]["hint"].as_str().unwrap().contains("vm_"));
     }
 
     #[test]
