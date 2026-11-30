@@ -1537,7 +1537,7 @@ async fn connect(
         // `terminate` skips destructors: remove this run's session folder first.
         drop(target);
         // The shell's own exit code is passed through, reported the way every other command does.
-        crate::exit::Exit::code(status.code().unwrap_or(1)).terminate();
+        crate::exit::Exit::code(exit_code_of(status)).terminate();
     }
     Ok(())
 }
