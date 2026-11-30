@@ -1140,3 +1140,42 @@ fn vms_create_with_wait_returns_the_machine_once_it_is_running() {
     let machine: Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
     assert_eq!(machine["state"], "running", "{machine}");
 }
+
+/// A gateway error on create (here a 502) can come after the backend recorded
+/// the machine, so it is reported as an unknown outcome, not a plain failure.
+#[test]
+fn vms_create_with_a_gateway_error_reports_an_unknown_outcome() {
+    let body = r#"{"error":{"code":"server.bad_gateway","message":"Bad gateway."}}"#;
+    let Some(url) = fake_api(vec![format!(
+        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )]) else {
+        eprintln!("skipping: cannot bind a loopback port here");
+        return;
+    };
+    let project = Project::new();
+
+    let out = project
+        .command(
+            &[
+                "vms",
+                "create",
+                "--location",
+                "eu",
+                "--json",
+                "--api-key",
+                "k",
+            ],
+            &url,
+        )
+        .output()
+        .unwrap();
+
+    check(
+        "vms create 502",
+        &out,
+        1,
+        "request.outcome_unknown",
+        Reported::NotAsserted,
+    );
+}

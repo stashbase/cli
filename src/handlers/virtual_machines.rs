@@ -474,12 +474,16 @@ async fn create_machine(
     // After a Ctrl+C the spinner goes before the warning below.
     clear_spinner_after_ctrl_c(&mut spinner);
     let mut result = created.map_err(|error| {
-            // A lost answer or a Ctrl+C mid-request: the server may have recorded the machine
-            // anyway, and a blind retry could make a second one. On a Ctrl+C the CLI prints only
+            // A lost answer, a server or gateway error (a 502 or 504 can come after the backend
+            // recorded the machine), or a Ctrl+C mid-request: the server may have recorded the
+            // machine anyway, and a blind retry could make a second one. On a Ctrl+C the CLI prints only
             // "Request aborted", so the warning is printed here. `--json` keeps its one document.
             const UNCONFIRMED: &str = "Could not confirm whether the virtual machine was created. Check `stashbase vms list` before retrying.";
             let unconfirmed = virtual_machines::aborted()
-                || error.downcast_ref::<virtual_machines::NoAnswer>().is_some();
+                || error.downcast_ref::<virtual_machines::NoAnswer>().is_some()
+                || error
+                    .downcast_ref::<virtual_machines::ApiRefusal>()
+                    .is_some_and(|refusal| refusal.status >= 500);
             if json && unconfirmed {
                 // The original error is already a JSON document; replace it with one that says
                 // the outcome is unknown, so automation does not blindly retry. Printed here and
@@ -504,7 +508,7 @@ async fn create_machine(
             } else if virtual_machines::aborted() {
                 eprintln!("{UNCONFIRMED}");
                 error
-            } else if error.downcast_ref::<virtual_machines::NoAnswer>().is_some() {
+            } else if unconfirmed {
                 error.context(UNCONFIRMED)
             } else {
                 error
