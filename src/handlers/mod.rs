@@ -14,4 +14,5 @@ pub mod secrets;
 pub mod setup;
 pub mod ssh;
 pub mod telemetry;
+pub mod virtual_machines;
 pub mod webhooks;

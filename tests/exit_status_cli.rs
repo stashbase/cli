@@ -14,7 +14,7 @@
 #![cfg(unix)]
 
 use std::{
-    io::Read,
+    io::{Read, Write},
     net::TcpListener,
     path::PathBuf,
     process::{Command, Output, Stdio},
@@ -878,4 +878,304 @@ fn conflicting_scope_flags_are_reported_as_validation_failures() {
         assert_eq!(events[0]["outcome"], "error", "{}: {}", args[0], events[0]);
         assert_eq!(events[0]["error_kind"], "validation", "{}", args[0]);
     }
+}
+
+// ---- virtual machines ---------------------------------------------------
+
+/// A failed request under `--json` prints one JSON document on stderr, with no
+/// "Caused by:" chain after it, so scripts can parse it.
+#[test]
+fn a_vms_request_that_fails_under_json_prints_one_json_document() {
+    let project = Project::new();
+
+    let out = project.run(&["vms", "list", "--json", "--api-key", "k"]);
+
+    check(
+        "vms list --json",
+        &out,
+        1,
+        "Could not connect to the API",
+        Reported::NotAsserted,
+    );
+    let stderr: String = text(&out.stderr)
+        .lines()
+        .filter(|line| !line.starts_with(DEBUG_PREFIX))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let error: Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|e| panic!("stderr is not one JSON document ({e}):\n{stderr}"));
+    assert_eq!(error["ok"], false, "{error}");
+}
+
+/// `--ssh-arg` values outside the allowlist are refused before any request,
+/// including grouped short options that would set a config file.
+#[test]
+fn vms_connect_refuses_ssh_args_that_could_replace_the_host_key_pin() {
+    let project = Project::new();
+
+    for arg in [
+        "--ssh-arg=-vF/tmp/config",
+        "--ssh-arg=-oKnownHostsCommand=/bin/true",
+    ] {
+        let out = project.run(&["vms", "connect", "vm_x", arg, "--api-key", "k"]);
+        check(arg, &out, 1, "is not supported", Reported::NotAsserted);
+        // Refused up front: the dead API was never contacted.
+        assert!(
+            !text(&out.stderr).contains("Could not connect"),
+            "{arg}: {}",
+            text(&out.stderr)
+        );
+    }
+}
+
+/// Ctrl+C while a create request hangs stops the command with 130 and keeps
+/// the warning that the machine may exist anyway.
+#[test]
+fn ctrl_c_during_vms_create_exits_130_and_warns_to_check_the_list() {
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        eprintln!("skipping: cannot bind a loopback port here");
+        return;
+    };
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    // Accept and never answer, so the request hangs until it is aborted.
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+            let _ = stream.read(&mut [0u8; 1024]);
+            held.push(stream);
+        }
+    });
+    let project = Project::new();
+
+    let mut child = project
+        .command(
+            &["vms", "create", "--location", "eu", "--api-key", "k"],
+            &url,
+        )
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(800));
+    let _ = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status();
+    let started = Instant::now();
+    let out = loop {
+        if child.try_wait().unwrap().is_some() {
+            break child.wait_with_output().unwrap();
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("vms create did not stop after Ctrl-C");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+
+    check(
+        "vms create ctrl-c",
+        &out,
+        130,
+        "Check `stashbase vms list` before retrying",
+        Reported::NotAsserted,
+    );
+    assert!(text(&out.stderr).contains("Request aborted"));
+}
+
+/// A fake API on a loopback port that answers each request with the next of
+/// `responses` (raw HTTP), then closes the connection. `None` when the OS
+/// refuses the port.
+fn fake_api(responses: Vec<String>) -> Option<String> {
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        let mut responses = responses.into_iter();
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = stream.read(&mut [0u8; 8192]);
+            let Some(response) = responses.next() else {
+                return;
+            };
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    Some(url)
+}
+
+/// A success whose body is cut off: the machine may exist, so the user is told
+/// to check before retrying instead of seeing only a parse error.
+#[test]
+fn vms_create_with_a_cut_off_answer_warns_to_check_the_list() {
+    let Some(url) = fake_api(vec![
+        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"data\":{\"id\""
+            .to_owned(),
+    ]) else {
+        eprintln!("skipping: cannot bind a loopback port here");
+        return;
+    };
+    let project = Project::new();
+
+    let out = project
+        .command(
+            &["vms", "create", "--location", "eu", "--api-key", "k"],
+            &url,
+        )
+        .output()
+        .unwrap();
+
+    check(
+        "vms create cut off",
+        &out,
+        1,
+        "Check `stashbase vms list` before retrying",
+        Reported::NotAsserted,
+    );
+}
+
+/// A refusal while waiting for a machine (here a revoked key) ends the wait at
+/// once instead of polling until it times out as "still starting".
+#[test]
+fn a_refusal_while_waiting_for_a_vm_stops_the_wait() {
+    let id = "0b9f7c4e-6a3d-4f1e-9c2b-5d8e7f6a1b2c";
+    let json = |status: &str, body: String| {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let Some(url) = fake_api(vec![
+        json(
+            "200 OK",
+            format!(r#"{{"data":[{{"id":"{id}","state":"creating"}}]}}"#),
+        ),
+        json(
+            "401 Unauthorized",
+            r#"{"error":{"code":"auth.invalid_api_key","message":"Invalid API key."}}"#.to_owned(),
+        ),
+    ]) else {
+        eprintln!("skipping: cannot bind a loopback port here");
+        return;
+    };
+    let project = Project::new();
+
+    let mut child = project
+        .command(&["vms", "connect", id, "--api-key", "k"], &url)
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let out = loop {
+        if child.try_wait().unwrap().is_some() {
+            break child.wait_with_output().unwrap();
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            panic!("the wait went on after the API refused");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+
+    check(
+        "vms connect refused while waiting",
+        &out,
+        1,
+        "auth.invalid_api_key",
+        Reported::NotAsserted,
+    );
+    assert!(
+        !text(&out.stderr).contains("still starting"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the wait went on"
+    );
+}
+
+/// `vms create --wait` follows the new machine until it is running and returns
+/// it then, not while it is still being created.
+#[test]
+fn vms_create_with_wait_returns_the_machine_once_it_is_running() {
+    let id = "0b9f7c4e-6a3d-4f1e-9c2b-5d8e7f6a1b2c";
+    let json = |status: &str, body: String| {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let Some(url) = fake_api(vec![
+        json(
+            "201 Created",
+            format!(r#"{{"data":{{"id":"{id}","state":"creating"}}}}"#),
+        ),
+        json(
+            "200 OK",
+            format!(r#"{{"data":[{{"id":"{id}","state":"running","ready":true}}]}}"#),
+        ),
+    ]) else {
+        eprintln!("skipping: cannot bind a loopback port here");
+        return;
+    };
+    let project = Project::new();
+
+    let out = project
+        .command(
+            &[
+                "vms",
+                "create",
+                "--location",
+                "eu",
+                "--wait",
+                "--json",
+                "--api-key",
+                "k",
+            ],
+            &url,
+        )
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let machine: Value = serde_json::from_slice(&out.stdout).expect("one JSON document");
+    assert_eq!(machine["state"], "running", "{machine}");
+}
+
+/// A gateway error on create (here a 502) can come after the backend recorded
+/// the machine, so it is reported as an unknown outcome, not a plain failure.
+#[test]
+fn vms_create_with_a_gateway_error_reports_an_unknown_outcome() {
+    let body = r#"{"error":{"code":"server.bad_gateway","message":"Bad gateway."}}"#;
+    let Some(url) = fake_api(vec![format!(
+        "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )]) else {
+        eprintln!("skipping: cannot bind a loopback port here");
+        return;
+    };
+    let project = Project::new();
+
+    let out = project
+        .command(
+            &[
+                "vms",
+                "create",
+                "--location",
+                "eu",
+                "--json",
+                "--api-key",
+                "k",
+            ],
+            &url,
+        )
+        .output()
+        .unwrap();
+
+    check(
+        "vms create 502",
+        &out,
+        1,
+        "request.outcome_unknown",
+        Reported::NotAsserted,
+    );
 }
