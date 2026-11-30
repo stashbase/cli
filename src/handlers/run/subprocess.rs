@@ -850,11 +850,22 @@ fn sandbox_command_with_filesystem_policy(
             if let Some(error) = systemd_network_enforcement_error() {
                 anyhow::bail!(error);
             }
-            // The network boundary needs systemd, so its filesystem rules can't move to bubblewrap.
-            if !denied_read_paths.is_empty() || !denied_write_paths.is_empty() {
-                if let Some(error) = systemd_filesystem_enforcement_error() {
+            // The network boundary needs systemd. When its scopes reject filesystem properties
+            // (`Unknown assignment: InaccessiblePaths=`), bubblewrap applies the filesystem rules
+            // inside the scope: the scope's IP rules cover every process in it, bubblewrap too.
+            if (!denied_read_paths.is_empty() || !denied_write_paths.is_empty())
+                && systemd_filesystem_enforcement_error().is_some()
+            {
+                if let Some(error) = bubblewrap_enforcement_error() {
                     anyhow::bail!(error);
                 }
+                return systemd_with_bubblewrap_command(
+                    command,
+                    denied_read_paths,
+                    denied_write_paths,
+                    current_dir,
+                )
+                .map_err(|error| anyhow::anyhow!(error));
             }
         }
         if !sandbox
@@ -1291,6 +1302,22 @@ fn systemd_command(
     }
     args.extend(["--".to_owned(), command.to_owned()]);
     Ok(("systemd-run".to_owned(), args))
+}
+
+/// A sandboxed run where systemd holds the network boundary and bubblewrap, started inside
+/// the same scope, holds the filesystem rules: `systemd-run … -- bwrap … -- <command>`.
+#[cfg(target_os = "linux")]
+fn systemd_with_bubblewrap_command(
+    command: &str,
+    denied_read_paths: &[String],
+    denied_write_paths: &[String],
+    current_dir: &Path,
+) -> Result<(String, Vec<String>), String> {
+    let (bubblewrap, bubblewrap_args) =
+        bubblewrap_command(command, denied_read_paths, denied_write_paths, current_dir)?;
+    let (systemd_run, mut args) = systemd_command(&bubblewrap, true, &[], &[], current_dir)?;
+    args.extend(bubblewrap_args);
+    Ok((systemd_run, args))
 }
 
 #[cfg(target_os = "linux")]
@@ -2215,6 +2242,33 @@ mod tests {
         assert!(args.contains(&"--property=IPAddressDeny=any".to_owned()));
         assert!(args.contains(&"--property=IPAddressAllow=127.0.0.1".to_owned()));
         assert_eq!(args.last(), Some(&"curl".to_owned()));
+    }
+
+    /// Scopes that reject filesystem properties: systemd keeps the network rules and runs
+    /// bubblewrap, which applies the filesystem rules and then runs the command.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sandbox_nests_bubblewrap_in_the_systemd_scope() {
+        let denied = std::env::temp_dir().to_string_lossy().into_owned();
+        let (program, args) = super::systemd_with_bubblewrap_command(
+            "claude",
+            &[denied.clone()],
+            &[],
+            std::path::Path::new("/"),
+        )
+        .unwrap();
+        assert_eq!(program, "systemd-run");
+        assert!(args.contains(&"--property=IPAddressDeny=any".to_owned()));
+        assert!(!args
+            .iter()
+            .any(|arg| arg.starts_with("--property=InaccessiblePaths")));
+        let separator = args.iter().position(|arg| arg == "--").unwrap();
+        assert!(["bwrap", "bubblewrap"].contains(&args[separator + 1].as_str()));
+        let bubblewrap = &args[separator + 1..];
+        assert!(bubblewrap
+            .windows(2)
+            .any(|pair| pair == ["--tmpfs", denied.as_str()]));
+        assert_eq!(&bubblewrap[bubblewrap.len() - 2..], ["--", "claude"]);
     }
 
     #[cfg(target_os = "linux")]
