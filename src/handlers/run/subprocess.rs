@@ -1265,6 +1265,19 @@ fn bubblewrap_command(
         }) {
             continue;
         }
+        // `--ro-bind path path` needs an existing source; a missing one would
+        // abort the whole run. Nothing exists there to protect yet, so skip it.
+        if !Path::new(&path).exists() {
+            if Path::new(&path)
+                .file_name()
+                .is_none_or(|name| name != ".git")
+            {
+                eprintln!(
+                    "warning: deny_write path {path} does not exist; not protecting it in this run"
+                );
+            }
+            continue;
+        }
         args.extend(["--ro-bind".to_owned(), path.clone(), path]);
     }
     args.extend(["--".to_owned(), command.to_owned()]);
@@ -1295,10 +1308,12 @@ fn systemd_command(
         ]);
     }
     for path in super::fs_rules::expand_policy_entries(denied_read_paths, current_dir, None)? {
-        args.push(format!("--property=InaccessiblePaths={path}"));
+        // `-` makes systemd ignore a missing path instead of failing the run.
+        args.push(format!("--property=InaccessiblePaths=-{path}"));
     }
     for path in super::fs_rules::expand_policy_entries(denied_write_paths, current_dir, None)? {
-        args.push(format!("--property=ReadOnlyPaths={path}"));
+        // `-` makes systemd ignore a missing path instead of failing the run.
+        args.push(format!("--property=ReadOnlyPaths=-{path}"));
     }
     args.extend(["--".to_owned(), command.to_owned()]);
     Ok(("systemd-run".to_owned(), args))
@@ -2329,6 +2344,35 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn bubblewrap_skips_missing_deny_write_paths() {
+        let root =
+            std::env::temp_dir().join(format!("stashbase-missing-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("present.txt"), b"").unwrap();
+        let present = root.join("present.txt").to_string_lossy().into_owned();
+        let missing = root.join("missing.txt").to_string_lossy().into_owned();
+
+        let (_, args) = super::bubblewrap_command(
+            "sh",
+            &[],
+            &[present.clone(), missing.clone(), ".git".to_owned()],
+            &root,
+        )
+        .unwrap();
+        assert!(args.windows(3).any(|window| {
+            window
+                .iter()
+                .map(String::as_str)
+                .eq(["--ro-bind", present.as_str(), present.as_str()])
+        }));
+        assert!(!args
+            .iter()
+            .any(|arg| arg == &missing || arg.ends_with("/.git")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn linux_backends_expand_glob_entries_at_launch() {
         let root =
             std::env::temp_dir().join(format!("stashbase-glob-test-{}", uuid::Uuid::new_v4()));
@@ -2341,8 +2385,8 @@ mod tests {
 
         let (_, systemd) =
             super::systemd_command("sh", false, &["**/.env*".to_owned()], &[], &root).unwrap();
-        assert!(systemd.contains(&format!("--property=InaccessiblePaths={env}")));
-        assert!(systemd.contains(&format!("--property=InaccessiblePaths={env_local}")));
+        assert!(systemd.contains(&format!("--property=InaccessiblePaths=-{env}")));
+        assert!(systemd.contains(&format!("--property=InaccessiblePaths=-{env_local}")));
         assert!(!systemd.iter().any(|arg| arg.contains("readme")));
 
         let (_, bwrap) =
