@@ -1556,10 +1556,19 @@ fn split_remote(arg: &str) -> Option<(Option<&str>, &str)> {
 /// A local `scp` operand that scp cannot mistake for `host:path`: a relative path gets `./` in
 /// front, since scp only looks for a host before the first `/`.
 fn local_operand(path: &str) -> std::ffi::OsString {
-    if Path::new(path).is_absolute() || path.starts_with("./") || path.starts_with("../") {
+    // `has_root` also covers `/x` and `\\x` on Windows, which are not absolute there (no drive).
+    // The `./` prefix is written with `/` on every platform: scp accepts it on Windows too.
+    let explicit = Path::new(path).is_absolute()
+        || Path::new(path).has_root()
+        || ["./", "../"].iter().any(|prefix| path.starts_with(prefix))
+        || (cfg!(windows)
+            && [".\\", "..\\"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix)));
+    if explicit {
         path.into()
     } else {
-        Path::new(".").join(path).into_os_string()
+        format!("./{path}").into()
     }
 }
 
@@ -2070,6 +2079,15 @@ mod tests {
         assert_eq!(local_operand("-rf"), "./-rf");
         assert_eq!(local_operand("../out"), "../out");
         assert_eq!(local_operand("/tmp/a:b"), "/tmp/a:b");
+        assert_eq!(local_operand("./out"), "./out");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_scp_operands_keep_their_own_form() {
+        assert_eq!(local_operand(r"C:\data\a.txt"), r"C:\data\a.txt");
+        assert_eq!(local_operand(r".\out"), r".\out");
+        assert_eq!(local_operand(r"..\out"), r"..\out");
     }
 
     #[test]
