@@ -1308,7 +1308,8 @@ fn systemd_command(
         ]);
     }
     for path in super::fs_rules::expand_policy_entries(denied_read_paths, current_dir, None)? {
-        args.push(format!("--property=InaccessiblePaths={path}"));
+        // `-` makes systemd ignore a missing path instead of failing the run.
+        args.push(format!("--property=InaccessiblePaths=-{path}"));
     }
     for path in super::fs_rules::expand_policy_entries(denied_write_paths, current_dir, None)? {
         // `-` makes systemd ignore a missing path instead of failing the run.
@@ -2384,8 +2385,8 @@ mod tests {
 
         let (_, systemd) =
             super::systemd_command("sh", false, &["**/.env*".to_owned()], &[], &root).unwrap();
-        assert!(systemd.contains(&format!("--property=InaccessiblePaths={env}")));
-        assert!(systemd.contains(&format!("--property=InaccessiblePaths={env_local}")));
+        assert!(systemd.contains(&format!("--property=InaccessiblePaths=-{env}")));
+        assert!(systemd.contains(&format!("--property=InaccessiblePaths=-{env_local}")));
         assert!(!systemd.iter().any(|arg| arg.contains("readme")));
 
         let (_, bwrap) =
