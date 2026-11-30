@@ -4,6 +4,8 @@ set -euo pipefail
 REPO="stashbase/cli"
 BINARY_NAME="stashbase"
 DEFAULT_INSTALL_DIR="${HOME}/.local/bin"
+# An existing install this one could not replace (its folder is not writable).
+SHADOWED_BIN=""
 LATEST_CHECKSUMS_URL="https://github.com/${REPO}/releases/latest/download/checksums.txt"
 
 TMP_DIR="$(mktemp -d)"
@@ -72,7 +74,7 @@ detect_target() {
       TARGET="x86_64-unknown-linux-musl"
       ;;
     darwin-x86_64)
-      fail "Intel macOS is not supported in the beta. Use an Apple Silicon Mac or install from source."
+      fail "Intel macOS is not supported. Use an Apple Silicon Mac or install from source."
       ;;
     *)
       fail "unsupported platform: ${os}-${arch}"
@@ -87,9 +89,22 @@ choose_install_dir() {
   fi
 
   if need_cmd "${BINARY_NAME}"; then
-    local existing_bin
+    local existing_bin existing_dir
     existing_bin="$(command -v "${BINARY_NAME}")"
-    TARGET_INSTALL_DIR="$(dirname "${existing_bin}")"
+    existing_dir="$(dirname "${existing_bin}")"
+    if [ -w "${existing_dir}" ]; then
+      TARGET_INSTALL_DIR="${existing_dir}"
+      return
+    fi
+    # A system-wide install (for example one in a machine image) is updated in the user's
+    # own folder instead of asking for an administrator password the user may not have.
+    if [ "${existing_dir}" != "${DEFAULT_INSTALL_DIR}" ] \
+      && { [ -d "${DEFAULT_INSTALL_DIR}" ] || mkdir -p "${DEFAULT_INSTALL_DIR}" 2>/dev/null; }; then
+      SHADOWED_BIN="${existing_bin}"
+      TARGET_INSTALL_DIR="${DEFAULT_INSTALL_DIR}"
+      return
+    fi
+    TARGET_INSTALL_DIR="${existing_dir}"
     return
   fi
 
@@ -184,15 +199,39 @@ install_binary() {
   fi
 }
 
+# Where a folder comes on PATH (1 = first), or 0 when it is not on it.
+path_position() {
+  local wanted="$1" entry position=0
+  local IFS=":"
+  for entry in ${PATH}; do
+    position=$((position + 1))
+    if [ "${entry}" = "${wanted}" ]; then
+      printf '%s\n' "${position}"
+      return
+    fi
+  done
+  printf '0\n'
+}
+
 warn_if_not_on_path() {
-  case ":${PATH}:" in
-    *":${TARGET_INSTALL_DIR}:"*) ;;
-    *)
-      log "Warning: ${TARGET_INSTALL_DIR} is not on your PATH."
+  local new_position old_position
+  new_position="$(path_position "${TARGET_INSTALL_DIR}")"
+  if [ "${new_position}" = "0" ]; then
+    log "Warning: ${TARGET_INSTALL_DIR} is not on your PATH."
+    log "Add this line to your shell profile:"
+    log "  export PATH=\"${TARGET_INSTALL_DIR}:\$PATH\""
+    return
+  fi
+  if [ -n "${SHADOWED_BIN}" ]; then
+    old_position="$(path_position "$(dirname "${SHADOWED_BIN}")")"
+    if [ "${old_position}" != "0" ] && [ "${old_position}" -lt "${new_position}" ]; then
+      log "Warning: ${SHADOWED_BIN} comes first on your PATH, so it still runs."
       log "Add this line to your shell profile:"
       log "  export PATH=\"${TARGET_INSTALL_DIR}:\$PATH\""
-      ;;
-  esac
+    else
+      log "This copy takes precedence over ${SHADOWED_BIN}. Run 'hash -r' if your shell still finds the old one."
+    fi
+  fi
 }
 
 main() {
