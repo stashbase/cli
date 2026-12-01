@@ -107,7 +107,7 @@ pub(crate) fn bind_in_netns(pid: u32, address: SocketAddr) -> io::Result<std::ne
 }
 
 /// Runs in the forked child. Returns 0 after sending the listener, or the
-/// errno of the step that failed (also sent to the parent as 4 bytes).
+/// errno of the step that failed; the parent gets `step << 16 | errno` as 4 bytes.
 unsafe fn bind_and_send(
     user_ns: RawFd,
     net_ns: RawFd,
@@ -121,14 +121,14 @@ unsafe fn bind_and_send(
         code
     };
     if unsafe { libc::setns(user_ns, libc::CLONE_NEWUSER) } != 0 {
-        return fail(errno());
+        return fail(1 << 16 | errno());
     }
     if unsafe { libc::setns(net_ns, libc::CLONE_NEWNET) } != 0 {
-        return fail(errno());
+        return fail(2 << 16 | errno());
     }
     let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if socket < 0 {
-        return fail(errno());
+        return fail(3 << 16 | errno());
     }
     let one: libc::c_int = 1;
     unsafe {
@@ -148,10 +148,10 @@ unsafe fn bind_and_send(
         )
     } != 0
     {
-        return fail(errno());
+        return fail(4 << 16 | errno());
     }
     if unsafe { libc::listen(socket, 1024) } != 0 {
-        return fail(errno());
+        return fail(5 << 16 | errno());
     }
 
     // Send the listener with a zero status word.
@@ -211,7 +211,16 @@ fn receive_listener(channel: RawFd) -> io::Result<std::net::TcpListener> {
     match descriptor {
         Some(fd) => Ok(unsafe { std::net::TcpListener::from_raw_fd(fd) }),
         None if read as usize == std::mem::size_of::<libc::c_int>() && status != 0 => {
-            Err(io::Error::from_raw_os_error(status))
+            let step = match status >> 16 {
+                1 => "joining the user namespace",
+                2 => "joining the network namespace",
+                3 => "creating the socket",
+                4 => "binding",
+                5 => "listening",
+                _ => "preparing the listener",
+            };
+            let error = io::Error::from_raw_os_error(status & 0xffff);
+            Err(io::Error::new(error.kind(), format!("{step}: {error}")))
         }
         None => Err(io::Error::other(
             "the namespace helper exited without returning a socket",
