@@ -15,28 +15,64 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 
-/// A process inside rootless Docker's user *and* network namespaces.
-///
-/// `dockerd` itself (`$XDG_RUNTIME_DIR/docker.pid`) comes first: with
-/// rootlesskit's `--detach-netns` (the default in recent Docker releases)
-/// the rootlesskit child stays in the host network namespace and only
-/// `dockerd` runs in the detached one that holds the bridges, so joining
-/// the child's network namespace is refused with `EPERM`. Without
-/// detach-netns both processes share the same namespaces, and the child's
-/// pid remains a fallback.
-pub(crate) fn rootless_docker_pid() -> Option<u32> {
-    let runtime_dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
-    ["docker.pid", "dockerd-rootless/child_pid"]
-        .iter()
-        .find_map(|name| parse_child_pid(&std::fs::read_to_string(runtime_dir.join(name)).ok()?))
+/// The namespace files to join: rootless Docker's user namespace and the
+/// network namespace that holds its bridge networks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Namespaces {
+    pub user: PathBuf,
+    pub net: PathBuf,
 }
+
+impl Namespaces {
+    fn of_pid(pid: u32) -> Self {
+        Self {
+            user: PathBuf::from(format!("/proc/{pid}/ns/user")),
+            net: PathBuf::from(format!("/proc/{pid}/ns/net")),
+        }
+    }
+}
+
+/// Finds rootless Docker's namespaces for this user, if it is running.
+///
+/// The user namespace is that of rootlesskit's child
+/// (`$XDG_RUNTIME_DIR/dockerd-rootless/child_pid`). With `--detach-netns`
+/// (the default in recent Docker releases) the child and `dockerd` both stay
+/// in the host network namespace, and the bridges live in a detached one
+/// that rootlesskit bind-mounts at `<state-dir>/netns` inside the child's
+/// mount namespace; it is reached through `/proc/<child>/root`, the same
+/// path slirp4netns is given. Without detach-netns the child's own network
+/// namespace is the right one.
+pub(crate) fn rootless_docker_namespaces() -> Option<Namespaces> {
+    let state_dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("dockerd-rootless");
+    let pid = parse_child_pid(&std::fs::read_to_string(state_dir.join("child_pid")).ok()?)?;
+    let mut namespaces = Namespaces::of_pid(pid);
+    let detached = PathBuf::from(format!("/proc/{pid}/root"))
+        .join(state_dir.join("netns").strip_prefix("/").ok()?);
+    if is_network_namespace(&detached) {
+        namespaces.net = detached;
+    }
+    Some(namespaces)
+}
+
+/// True when `path` is a network namespace (an `nsfs` file), not just the
+/// empty placeholder file a bind mount is made on.
+fn is_network_namespace(path: &std::path::Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    unsafe { libc::ioctl(file.as_raw_fd(), NS_GET_NSTYPE) == libc::CLONE_NEWNET }
+}
+
+/// `NS_GET_NSTYPE` from `<linux/nsfs.h>`: `_IO(0xb7, 0x3)`.
+const NS_GET_NSTYPE: libc::Ioctl = 0xb703;
 
 fn parse_child_pid(raw: &str) -> Option<u32> {
     raw.trim().parse().ok().filter(|pid| *pid > 0)
 }
 
-fn open_ns(pid: u32, kind: &str) -> io::Result<OwnedFd> {
-    let file = std::fs::File::open(format!("/proc/{pid}/ns/{kind}"))?;
+fn open_ns(path: &std::path::Path) -> io::Result<OwnedFd> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
     Ok(OwnedFd::from(file))
 }
 
@@ -48,17 +84,20 @@ fn cvt(result: libc::c_int) -> io::Result<libc::c_int> {
     }
 }
 
-/// Binds a TCP listener to `address` inside the network namespace of `pid`
-/// (rootlesskit's child) and returns it to this process.
-pub(crate) fn bind_in_netns(pid: u32, address: SocketAddr) -> io::Result<std::net::TcpListener> {
+/// Binds a TCP listener to `address` inside `namespaces` and returns it to
+/// this process.
+pub(crate) fn bind_in_netns(
+    namespaces: &Namespaces,
+    address: SocketAddr,
+) -> io::Result<std::net::TcpListener> {
     let SocketAddr::V4(address) = address else {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "only IPv4 gateway addresses are supported",
         ));
     };
-    let user_ns = open_ns(pid, "user")?;
-    let net_ns = open_ns(pid, "net")?;
+    let user_ns = open_ns(&namespaces.user)?;
+    let net_ns = open_ns(&namespaces.net)?;
 
     let mut pair = [0 as RawFd; 2];
     cvt(unsafe {
@@ -259,7 +298,8 @@ mod tests {
             host_net
         );
 
-        let listener = bind_in_netns(pid, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener =
+            bind_in_netns(&Namespaces::of_pid(pid), "127.0.0.1:0".parse().unwrap()).unwrap();
         let port = listener.local_addr().unwrap().port();
         assert_ne!(port, 0);
         // The port lives in the other namespace: the host has no listener there.
@@ -269,8 +309,22 @@ mod tests {
     }
 
     #[test]
+    fn recognises_network_namespace_files() {
+        assert!(is_network_namespace(std::path::Path::new(
+            "/proc/self/ns/net"
+        )));
+        assert!(!is_network_namespace(std::path::Path::new(
+            "/proc/self/ns/user"
+        )));
+        assert!(!is_network_namespace(std::path::Path::new(
+            "/proc/self/status"
+        )));
+        assert!(!is_network_namespace(std::path::Path::new("/nonexistent")));
+    }
+
+    #[test]
     fn rejects_ipv6_addresses() {
-        let error = bind_in_netns(1, "[::1]:0".parse().unwrap()).unwrap_err();
+        let error = bind_in_netns(&Namespaces::of_pid(1), "[::1]:0".parse().unwrap()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 }

@@ -1273,12 +1273,12 @@ async fn bind_proxy_listener(bind_address: &str) -> Result<TcpListener> {
     };
     #[cfg(target_os = "linux")]
     if error.kind() == std::io::ErrorKind::AddrNotAvailable {
-        if let (Some(pid), Ok(address)) = (
-            super::rootless_netns::rootless_docker_pid(),
+        if let (Some(namespaces), Ok(address)) = (
+            super::rootless_netns::rootless_docker_namespaces(),
             bind_address.parse::<std::net::SocketAddr>(),
         ) {
             let listener = tokio::task::spawn_blocking(move || {
-                super::rootless_netns::bind_in_netns(pid, address)
+                super::rootless_netns::bind_in_netns(&namespaces, address)
             })
             .await
             .context("the rootless Docker namespace helper panicked")?
