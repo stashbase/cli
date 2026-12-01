@@ -5,6 +5,8 @@ pub mod format;
 pub mod fs_rules;
 pub mod mcp_stdio;
 pub mod proxy;
+#[cfg(target_os = "linux")]
+pub mod rootless_netns;
 pub mod routing;
 pub mod scan_sandbox;
 pub mod subprocess;
