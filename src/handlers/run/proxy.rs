@@ -1262,6 +1262,33 @@ pub struct Proxy {
     revocation_path: Arc<RwLock<Option<PathBuf>>>,
 }
 
+/// Binds the proxy's listener. With rootless Docker on Linux, a Docker run
+/// network's gateway address exists only inside rootlesskit's network
+/// namespace, so a plain bind fails with "Address not available"; the
+/// listener is then created inside that namespace instead.
+async fn bind_proxy_listener(bind_address: &str) -> Result<TcpListener> {
+    let error = match TcpListener::bind(bind_address).await {
+        Ok(listener) => return Ok(listener),
+        Err(error) => error,
+    };
+    #[cfg(target_os = "linux")]
+    if error.kind() == std::io::ErrorKind::AddrNotAvailable {
+        if let (Some(pid), Ok(address)) = (
+            super::rootless_netns::rootlesskit_child_pid(),
+            bind_address.parse::<std::net::SocketAddr>(),
+        ) {
+            let listener = tokio::task::spawn_blocking(move || {
+                super::rootless_netns::bind_in_netns(pid, address)
+            })
+            .await
+            .context("the rootless Docker namespace helper panicked")?
+            .context("could not bind inside rootless Docker's network namespace")?;
+            return Ok(TcpListener::from_std(listener)?);
+        }
+    }
+    Err(error.into())
+}
+
 impl Proxy {
     #[cfg(test)]
     pub async fn start(
@@ -1444,7 +1471,7 @@ impl Proxy {
             append_system_roots(&ca_file)?;
         }
         let bind_address = format!("{bind_host}:{}", proxy_port.unwrap_or(0));
-        let listener = TcpListener::bind(&bind_address)
+        let listener = bind_proxy_listener(&bind_address)
             .await
             .with_context(|| format!("failed to bind credential proxy to {bind_address}"))?;
         let address = listener.local_addr()?;
