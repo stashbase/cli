@@ -1274,7 +1274,7 @@ async fn bind_proxy_listener(bind_address: &str) -> Result<TcpListener> {
     #[cfg(target_os = "linux")]
     if error.kind() == std::io::ErrorKind::AddrNotAvailable {
         if let (Some(pid), Ok(address)) = (
-            super::rootless_netns::rootlesskit_child_pid(),
+            super::rootless_netns::rootless_docker_pid(),
             bind_address.parse::<std::net::SocketAddr>(),
         ) {
             let listener = tokio::task::spawn_blocking(move || {

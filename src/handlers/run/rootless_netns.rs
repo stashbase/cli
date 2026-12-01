@@ -15,18 +15,20 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 
-/// Where `dockerd-rootless.sh` (via rootlesskit `--state-dir`) records the
-/// pid of the process that owns the rootless network namespace.
-fn child_pid_path() -> Option<PathBuf> {
-    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
-    Some(PathBuf::from(runtime_dir).join("dockerd-rootless/child_pid"))
-}
-
-/// The pid owning rootless Docker's network namespace, when rootless Docker
-/// is running for this user.
-pub(crate) fn rootlesskit_child_pid() -> Option<u32> {
-    let raw = std::fs::read_to_string(child_pid_path()?).ok()?;
-    parse_child_pid(&raw)
+/// A process inside rootless Docker's user *and* network namespaces.
+///
+/// `dockerd` itself (`$XDG_RUNTIME_DIR/docker.pid`) comes first: with
+/// rootlesskit's `--detach-netns` (the default in recent Docker releases)
+/// the rootlesskit child stays in the host network namespace and only
+/// `dockerd` runs in the detached one that holds the bridges, so joining
+/// the child's network namespace is refused with `EPERM`. Without
+/// detach-netns both processes share the same namespaces, and the child's
+/// pid remains a fallback.
+pub(crate) fn rootless_docker_pid() -> Option<u32> {
+    let runtime_dir = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    ["docker.pid", "dockerd-rootless/child_pid"]
+        .iter()
+        .find_map(|name| parse_child_pid(&std::fs::read_to_string(runtime_dir.join(name)).ok()?))
 }
 
 fn parse_child_pid(raw: &str) -> Option<u32> {
