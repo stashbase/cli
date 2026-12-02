@@ -2343,6 +2343,34 @@ fn proxy_request(
                     ));
                 }
             };
+        // A credential sent over plain HTTP would cross the network readable
+        // by anyone on the path. Loopback stays allowed for local servers.
+        // Only credentials this proxy injects: in remote mode the Agent Proxy
+        // server applies them and decides how it reaches the destination.
+        if secret_name.is_some()
+            && state.remote_for(host.as_deref()).is_none()
+            && sends_in_plaintext(
+                request.uri().scheme_str(),
+                connect_authority.is_some(),
+                host.as_deref(),
+            )
+        {
+            state.record_audit_with_request(
+                &request_id,
+                "credential_plaintext_refused",
+                host.as_deref(),
+                Some(request.method()),
+                secret_name.as_deref(),
+                Some(StatusCode::FORBIDDEN),
+                Some(started.elapsed()),
+            );
+            return Ok(proxy_error_response_with_id(
+                StatusCode::FORBIDDEN,
+                "proxy.credential_requires_https",
+                "Agent Proxy applies credentials only over HTTPS. Use an https:// URL for this destination.",
+                Some(&request_id),
+            ));
+        }
         // A per-secret host is not general egress. It is permitted only when
         // this request carries that secret's configured placeholder; all other
         // traffic must be explicitly listed in `egress_hosts`.
@@ -4743,6 +4771,26 @@ fn upstream_error_action(error: &reqwest::Error) -> &'static str {
     } else {
         "upstream_request_failed"
     }
+}
+
+/// Whether a request leaves this proxy unencrypted: not inside a CONNECT
+/// tunnel, not an absolute `https://` URL, and not to a loopback address.
+fn sends_in_plaintext(scheme: Option<&str>, in_tunnel: bool, host: Option<&str>) -> bool {
+    if in_tunnel || scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("https")) {
+        return false;
+    }
+    !host.is_some_and(is_loopback_host)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn request_host(request: &Request<Incoming>, connect_authority: Option<&str>) -> Option<String> {
@@ -8063,6 +8111,67 @@ mod tests {
             Some("Bearer real-token")
         );
         proxy.stop().await;
+    }
+
+    #[tokio::test]
+    async fn refuses_a_credential_over_plain_http_to_a_remote_host() {
+        let proxy = Proxy::start(
+            HashMap::from([("GH_TOKEN".to_owned(), "real-token".to_owned())]),
+            ProxyPolicy::permissive(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Refused before any connection: `.invalid` never resolves.
+        let response = proxy_client(&proxy)
+            .get("http://api.example.invalid/")
+            .header(AUTHORIZATION, "Bearer **STASHBASE_GH_TOKEN**")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = response.text().await.unwrap();
+        assert!(body.contains("proxy.credential_requires_https"), "{body}");
+        assert!(!body.contains("real-token"));
+        proxy.stop().await;
+    }
+
+    #[test]
+    fn only_unencrypted_requests_to_non_loopback_hosts_are_plaintext() {
+        assert!(sends_in_plaintext(
+            Some("http"),
+            false,
+            Some("api.github.com")
+        ));
+        assert!(sends_in_plaintext(None, false, Some("api.github.com")));
+        assert!(sends_in_plaintext(None, false, None));
+        assert!(!sends_in_plaintext(None, true, Some("api.github.com")));
+        assert!(!sends_in_plaintext(
+            Some("HTTPS"),
+            false,
+            Some("api.github.com")
+        ));
+        for host in [
+            "localhost",
+            "app.localhost",
+            "127.0.0.1",
+            "127.1.2.3",
+            "::1",
+            "[::1]",
+        ] {
+            assert!(
+                !sends_in_plaintext(Some("http"), false, Some(host)),
+                "{host}"
+            );
+        }
+        assert!(sends_in_plaintext(
+            Some("http"),
+            false,
+            Some("localhost.example.com")
+        ));
+        assert!(sends_in_plaintext(Some("http"), false, Some("10.0.0.5")));
     }
 
     #[tokio::test]
