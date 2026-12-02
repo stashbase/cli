@@ -261,6 +261,22 @@ pub(crate) fn from_env_secrets(
         .collect()
 }
 
+/// Where a local run fetches stored secrets from: the profile's `project`,
+/// `environment` and `file`, or nothing when every binding reads its value
+/// with `from_env`, so the run doesn't load an environment it would discard.
+fn store_source(
+    profile: &crate::models::agent::AgentProfile,
+) -> (Option<String>, Option<String>, Option<String>) {
+    if !profile.has_store_bindings() {
+        return (None, None, None);
+    }
+    (
+        profile.secrets.project.clone(),
+        profile.secrets.environment.clone(),
+        profile.file.clone(),
+    )
+}
+
 fn secret_child_name(
     name: &str,
     binding: &crate::models::agent::AgentBindingProfile,
@@ -1575,10 +1591,11 @@ pub async fn handle_cli(args: Cli) -> Exit {
                             local_session_id.clone(),
                         )?)
                     };
+                    let (store_project, store_environment, store_file) = store_source(&profile);
                     let args = HandleRunArgs {
                         api_key,
-                        project: profile.secrets.project,
-                        environment: profile.secrets.environment,
+                        project: store_project,
+                        environment: store_environment,
                         command: agent_run.command,
                         proxy: true,
                         proxy_port: agent_run.proxy_port,
@@ -1598,7 +1615,7 @@ pub async fn handle_cli(args: Cli) -> Exit {
                         hooks,
                         local_session,
                         config_file: None,
-                        file: profile.file,
+                        file: store_file,
                         expand_refs: None,
                         json_format: raw_output,
                         silent,
@@ -3332,5 +3349,26 @@ arguments = { mode = "draft" }
             .unwrap_err()
             .to_string();
         assert!(error.contains("[secrets.GH_TOKEN]") && error.contains("GITHUB_TOKEN"));
+    }
+
+    #[test]
+    fn a_run_with_only_from_env_bindings_fetches_nothing_from_the_store() {
+        let profile: AgentProfile = toml::from_str(
+            "[secrets]\nproject = \"app\"\nenvironment = \"dev\"\n\n[secrets.GH_TOKEN]\nfrom_env = \"GITHUB_TOKEN\"\nhosts = [\"api.github.com\"]\n",
+        )
+        .unwrap();
+        assert_eq!(super::store_source(&profile), (None, None, None));
+    }
+
+    #[test]
+    fn a_run_with_a_store_binding_keeps_its_source() {
+        let profile: AgentProfile = toml::from_str(
+            "[secrets]\nproject = \"app\"\nenvironment = \"dev\"\n\n[secrets.GH_TOKEN]\nfrom_env = \"GITHUB_TOKEN\"\nhosts = [\"api.github.com\"]\n\n[secrets.OPENAI]\nhosts = [\"api.openai.com\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::store_source(&profile),
+            (Some("app".to_owned()), Some("dev".to_owned()), None)
+        );
     }
 }
