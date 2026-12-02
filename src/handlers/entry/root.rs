@@ -233,6 +233,34 @@ fn is_toml_bare_key(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
+/// The values of the profile's `from_env` bindings, named by their source
+/// variable like secrets fetched from a store. Fails on the first variable
+/// that is unset or empty, naming it but never printing a value.
+pub(crate) fn from_env_secrets(
+    profile: &crate::models::agent::AgentProfile,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Vec<crate::models::secrets::SecretWithoutComment>> {
+    let mut names = profile
+        .secrets
+        .bindings
+        .iter()
+        .filter_map(|(name, binding)| binding.env_source(name).map(|var| (name, var)))
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+        .into_iter()
+        .map(|(binding, var)| match lookup(var) {
+            Some(value) if !value.is_empty() => Ok(crate::models::secrets::SecretWithoutComment {
+                name: var.to_owned(),
+                value,
+            }),
+            _ => anyhow::bail!(
+                "[secrets.{binding}] reads from_env variable '{var}', which is not set in this shell."
+            ),
+        })
+        .collect()
+}
+
 fn secret_child_name(
     name: &str,
     binding: &crate::models::agent::AgentBindingProfile,
@@ -1089,7 +1117,8 @@ pub async fn handle_cli(args: Cli) -> Exit {
                         && profile.personal_credentials.is_empty();
                     let personal_credentials_only = profile.secrets.bindings.is_empty()
                         && !profile.personal_credentials.is_empty();
-                    let valid_source = if personal_credentials_only {
+                    let no_store_bindings = !egress_only && !profile.has_store_bindings();
+                    let valid_source = if personal_credentials_only || no_store_bindings {
                         profile.file.is_none()
                             && matches!(
                                 (&profile.secrets.project, &profile.secrets.environment),
@@ -1124,6 +1153,9 @@ pub async fn handle_cli(args: Cli) -> Exit {
                     }
 
                     let is_remote = agent_run.remote;
+                    if is_remote && profile.has_from_env_bindings() {
+                        anyhow::bail!("--remote can't use 'from_env' bindings: their values stay on this machine. Store the secret in Stashbase instead.");
+                    }
                     if !is_remote && !profile.personal_credentials.is_empty() {
                         let error = InputValidationError::Run(
                             crate::models::validation::RunInputValidationError::PersonalCredentialsRequireRemote,
@@ -1142,9 +1174,23 @@ pub async fn handle_cli(args: Cli) -> Exit {
                         .iter()
                         .map(|(name, secret)| {
                             let child_name = secret_child_name(name, secret, is_remote);
-                            (secret.from.clone().unwrap_or_else(|| name.clone()), child_name)
+                            (secret.source_name(name).to_owned(), child_name)
                         })
                         .collect::<HashMap<_, _>>();
+                    // Read every `from_env` value before anything is removed:
+                    // the launcher strips the source names from the child.
+                    let env_secrets = match from_env_secrets(&profile, |var| std::env::var(var).ok()) {
+                        Ok(secrets) => secrets,
+                        Err(error) => {
+                            eprintln!("Agent profile '{}': {error}", agent_run.profile);
+                            return Ok(Exit::failed(ErrorKind::Validation));
+                        }
+                    };
+                    let store_sources = secret_bindings
+                        .keys()
+                        .filter(|source| !env_secrets.iter().any(|secret| &secret.name == *source))
+                        .cloned()
+                        .collect::<Vec<_>>();
                     if secret_bindings.len() != profile.secrets.bindings.len() {
                         eprintln!(
                             "Agent profile '{}' maps more than one binding to the same source secret.",
@@ -1541,8 +1587,9 @@ pub async fn handle_cli(args: Cli) -> Exit {
                         sandbox: network_sandbox,
                         audit_log,
                         secret_bindings: secret_bindings.clone(),
+                        env_secrets,
                         allow_file_override: true,
-                        only: secret_bindings.keys().cloned().collect(),
+                        only: store_sources,
                         exclude: Vec::new(),
                         set: Vec::new(),
                         set_comments: Vec::new(),
@@ -1595,6 +1642,7 @@ pub async fn handle_cli(args: Cli) -> Exit {
                     sandbox: false,
                     audit_log: None,
                     secret_bindings: HashMap::new(),
+                    env_secrets: Vec::new(),
                     allow_file_override: false,
                     exclude: run_cmd.exclude,
                     only: run_cmd.only,
@@ -2577,6 +2625,7 @@ arguments = { mode = "draft" }
             hosts: Vec::new(),
             rules: Vec::new(),
             from: None,
+            from_env: None,
             env: Some("GH_TOKEN".to_owned()),
             placeholder: None,
             header: None,
@@ -2809,6 +2858,7 @@ arguments = { mode = "draft" }
             hosts: vec!["api.example.com".to_owned()],
             rules: Vec::new(),
             from: from.map(str::to_owned),
+            from_env: None,
             env: None,
             placeholder: None,
             header: None,
@@ -3249,5 +3299,38 @@ arguments = { mode = "draft" }
             super::CredentialSource::Profile.profile_display("acme"),
             "acme"
         );
+    }
+
+    #[test]
+    fn from_env_secrets_read_each_variable_by_its_source_name() {
+        let profile: AgentProfile = toml::from_str(
+            "[secrets.GH_TOKEN]\nfrom_env = \"GITHUB_TOKEN\"\nhosts = [\"api.github.com\"]\n\n[secrets.NPM_TOKEN]\nfrom_env = true\nhosts = [\"registry.npmjs.org\"]\n\n[secrets.OPENAI]\nhosts = [\"api.openai.com\"]\n",
+        )
+        .unwrap();
+        let env = HashMap::from([
+            ("GITHUB_TOKEN".to_owned(), "gh-value".to_owned()),
+            ("NPM_TOKEN".to_owned(), "npm-value".to_owned()),
+        ]);
+        let secrets = super::from_env_secrets(&profile, |var| env.get(var).cloned()).unwrap();
+        let pairs = secrets
+            .iter()
+            .map(|secret| (secret.name.as_str(), secret.value.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pairs,
+            [("GITHUB_TOKEN", "gh-value"), ("NPM_TOKEN", "npm-value")]
+        );
+    }
+
+    #[test]
+    fn from_env_secrets_fail_on_an_unset_variable_without_a_value() {
+        let profile: AgentProfile = toml::from_str(
+            "[secrets.GH_TOKEN]\nfrom_env = \"GITHUB_TOKEN\"\nhosts = [\"api.github.com\"]\n",
+        )
+        .unwrap();
+        let error = super::from_env_secrets(&profile, |_| Some(String::new()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[secrets.GH_TOKEN]") && error.contains("GITHUB_TOKEN"));
     }
 }

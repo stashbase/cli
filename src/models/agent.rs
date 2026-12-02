@@ -541,6 +541,12 @@ pub struct AgentBindingProfile {
     pub rules: Vec<AgentHttpRule>,
     /// Source secret name to request. Defaults to this profile entry's name.
     pub from: Option<String>,
+    /// Local runs only: read the value from this variable in the environment
+    /// `stashbase` runs in instead of a secret source. `true` names the
+    /// binding itself. The variable is always removed from the child, which
+    /// sees only the placeholder under `env`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_env: Option<AgentFromEnv>,
     /// Environment variable exposed to the child. Defaults to this profile entry's name.
     pub env: Option<String>,
     /// Opaque value exposed to clients that validate credential syntax locally.
@@ -551,6 +557,52 @@ pub struct AgentBindingProfile {
     /// Template for the header value. `{value}` is replaced only inside the proxy.
     /// Defaults to `Bearer {value}` for Authorization and `{value}` for other headers.
     pub value_template: Option<String>,
+}
+
+/// `from_env = true` or `from_env = "VAR"`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum AgentFromEnv {
+    Enabled(bool),
+    Name(String),
+}
+
+impl AgentBindingProfile {
+    /// The host variable this binding reads, when it uses `from_env`.
+    pub fn env_source<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        match &self.from_env {
+            Some(AgentFromEnv::Enabled(true)) => Some(name),
+            Some(AgentFromEnv::Name(var)) => Some(var),
+            Some(AgentFromEnv::Enabled(false)) | None => None,
+        }
+    }
+
+    /// The name this binding's value comes from: the host variable for
+    /// `from_env`, otherwise the source secret (`from`, or the binding name).
+    pub fn source_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.env_source(name)
+            .or(self.from.as_deref())
+            .unwrap_or(name)
+    }
+}
+
+impl AgentProfile {
+    /// Whether any binding needs a secret store or file: `[secrets.*]`
+    /// bindings that don't read their value with `from_env`.
+    pub fn has_store_bindings(&self) -> bool {
+        self.secrets
+            .bindings
+            .iter()
+            .any(|(name, binding)| binding.env_source(name).is_none())
+    }
+
+    pub fn has_from_env_bindings(&self) -> bool {
+        self.secrets
+            .bindings
+            .iter()
+            .chain(&self.personal_credentials)
+            .any(|(name, binding)| binding.env_source(name).is_some())
+    }
 }
 
 /// An HTTP action rule applied before a secret is injected.

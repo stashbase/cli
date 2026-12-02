@@ -259,8 +259,51 @@ fn validate_runtime_requirements(profile: &AgentProfile) -> Vec<Check> {
     checks
 }
 
+fn validate_from_env(
+    target: &str,
+    binding: &crate::models::agent::AgentBindingProfile,
+    personal_credential: bool,
+    checks: &mut Vec<Check>,
+) {
+    let Some(from_env) = &binding.from_env else {
+        return;
+    };
+    let label = format!("Secret binding '{target}' from_env");
+    if personal_credential {
+        checks.push(fail(
+            label,
+            "Personal credentials come from your account; 'from_env' is only for [secrets.*] bindings."
+                .to_owned(),
+        ));
+        return;
+    }
+    if binding.from.is_some() && binding.env_source(target).is_some() {
+        checks.push(fail(
+            label.clone(),
+            "Set either 'from' (a secret source) or 'from_env' (a host variable), not both."
+                .to_owned(),
+        ));
+    }
+    if let crate::models::agent::AgentFromEnv::Name(var) = from_env {
+        if !valid_environment_name(var) {
+            checks.push(fail(
+                label,
+                "Must be true or an environment variable name: letters, digits, and underscores, not starting with a digit."
+                    .to_owned(),
+            ));
+        }
+    }
+}
+
 fn validate_remote_profile(profile: &AgentProfile) -> Vec<Check> {
     let mut checks = Vec::new();
+    if profile.has_from_env_bindings() {
+        checks.push(fail(
+            "Remote session profile",
+            "--remote can't use 'from_env' bindings: their values stay on this machine. Store the secret in Stashbase instead."
+                .to_owned(),
+        ));
+    }
     let needs_project_environment = !profile.secrets.bindings.is_empty();
     if profile.file.is_some()
         || (profile.secrets.bindings.is_empty() && profile.personal_credentials.is_empty())
@@ -341,7 +384,10 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
         profile.secrets.bindings.is_empty() && profile.personal_credentials.is_empty();
     let personal_credentials_only =
         profile.secrets.bindings.is_empty() && !profile.personal_credentials.is_empty();
-    let valid_source = if personal_credentials_only {
+    // `from_env` bindings read the shell, so a profile with only those (and
+    // personal credentials) needs no file and no project/environment.
+    let no_store_bindings = !egress_only && !profile.has_store_bindings();
+    let valid_source = if personal_credentials_only || no_store_bindings {
         profile.file.is_none()
             && matches!(
                 (&profile.secrets.project, &profile.secrets.environment),
@@ -382,6 +428,8 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
             "Secret source",
             if personal_credentials_only {
                 "Personal credentials: remote Agent Proxy only".to_owned()
+            } else if no_store_bindings {
+                "Host environment variables (from_env), local runs only".to_owned()
             } else {
                 match (&profile.file, &profile.secrets.project) {
                     (Some(file), Some(_)) => format!("Local file '{file}' with remote fallback"),
@@ -396,6 +444,9 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
             "Secret source",
             if personal_credentials_only {
                 "Personal credentials cannot use 'file' and, when [secrets] is set, require both 'project' and 'environment'."
+                    .to_owned()
+            } else if no_store_bindings {
+                "Every binding uses from_env, so 'file' is not used; set both [secrets] 'project' and 'environment' or neither."
                     .to_owned()
             } else {
                 "Set 'file', both [secrets] 'project' and 'environment', or both sources together."
@@ -569,7 +620,13 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
         if let Some(placeholder) = secret.placeholder.as_deref() {
             placeholders.entry(placeholder).or_default().push(target);
         }
-        let source = secret.from.as_deref().unwrap_or(target);
+        validate_from_env(
+            target,
+            secret,
+            profile.personal_credentials.contains_key(target),
+            &mut checks,
+        );
+        let source = secret.source_name(target);
         if source.trim().is_empty() {
             checks.push(fail(
                 format!("Secret binding '{target}'"),
@@ -1908,6 +1965,7 @@ mod tests {
                         hosts: vec!["api.example.com".to_owned()],
                         rules: Vec::new(),
                         from: None,
+                        from_env: None,
                         env: None,
                         placeholder: None,
                         header: Some("x-api-key".to_owned()),
@@ -1945,6 +2003,7 @@ mod tests {
                         hosts: vec!["api.example.com".to_owned()],
                         rules: Vec::new(),
                         from: None,
+                        from_env: None,
                         env: None,
                         placeholder: None,
                         header: Some("Authorization".to_owned()),
@@ -2004,6 +2063,7 @@ mod tests {
                     hosts: vec!["mcp.linear.app".to_owned()],
                     rules: Vec::new(),
                     from: None,
+                    from_env: None,
                     env: None,
                     placeholder: None,
                     header: None,
@@ -2044,6 +2104,7 @@ mod tests {
                             hosts: vec!["first.example.com".to_owned()],
                             rules: Vec::new(),
                             from: None,
+                            from_env: None,
                             env: None,
                             placeholder: Some("shared-placeholder".to_owned()),
                             header: None,
@@ -2056,6 +2117,7 @@ mod tests {
                             hosts: vec!["second.example.com".to_owned()],
                             rules: Vec::new(),
                             from: None,
+                            from_env: None,
                             env: None,
                             placeholder: Some("shared-placeholder".to_owned()),
                             header: None,
@@ -2082,6 +2144,7 @@ mod tests {
             hosts: vec!["api.example.com".to_owned()],
             rules: Vec::new(),
             from: None,
+            from_env: None,
             env: None,
             placeholder: None,
             header: None,
@@ -2610,5 +2673,79 @@ arguments = { team = ["Engineering"] }
         let failures = config_env_failures(&profile);
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(failures[0].contains("the limit is 262144 bytes"));
+    }
+
+    fn from_env_profile(toml_text: &str) -> AgentProfile {
+        toml::from_str(toml_text).unwrap()
+    }
+
+    fn failures(checks: Vec<Check>) -> Vec<String> {
+        checks
+            .into_iter()
+            .filter(|check| check.status == Status::Fail)
+            .map(|check| check.message)
+            .collect()
+    }
+
+    #[test]
+    fn from_env_bindings_need_no_secret_source() {
+        let profile = from_env_profile(
+            "[secrets.GH_TOKEN]\nfrom_env = \"GITHUB_TOKEN\"\nhosts = [\"api.github.com\"]\n\n[secrets.NPM_TOKEN]\nfrom_env = true\nhosts = [\"registry.npmjs.org\"]\n",
+        );
+        assert_eq!(failures(validate_profile(&profile)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn from_env_mixed_with_store_bindings_still_needs_a_source() {
+        let profile = from_env_profile(
+            "[secrets.GH_TOKEN]\nfrom_env = true\nhosts = [\"api.github.com\"]\n\n[secrets.OPENAI_API_KEY]\nhosts = [\"api.openai.com\"]\n",
+        );
+        assert!(failures(validate_profile(&profile))
+            .iter()
+            .any(|message| message.contains("Set 'file'")));
+    }
+
+    #[test]
+    fn from_env_rejects_from_invalid_names_and_remote() {
+        let profile = from_env_profile(
+            "[secrets.A]\nfrom = \"X\"\nfrom_env = true\nhosts = [\"a.example.com\"]\n\n[secrets.B]\nfrom_env = \"1BAD\"\nhosts = [\"b.example.com\"]\n",
+        );
+        let failed = failures(validate_profile(&profile));
+        assert!(failed.iter().any(|message| message.contains("not both")));
+        assert!(failed
+            .iter()
+            .any(|message| message.contains("environment variable name")));
+        assert!(failures(validate_remote_profile(&profile))
+            .iter()
+            .any(|message| message.contains("from_env")));
+    }
+
+    #[test]
+    fn from_env_false_is_an_ordinary_store_binding() {
+        let profile = from_env_profile(
+            "[secrets.A]\nfrom = \"X\"\nfrom_env = false\nhosts = [\"a.example.com\"]\n",
+        );
+        assert!(!failures(validate_profile(&profile))
+            .iter()
+            .any(|message| message.contains("not both")));
+        assert!(profile.has_store_bindings());
+    }
+
+    #[test]
+    fn from_env_is_rejected_on_personal_credentials() {
+        let profile = from_env_profile(
+            "[personal_credentials.LINEAR]\nfrom_env = true\nhosts = [\"mcp.linear.app\"]\n",
+        );
+        assert!(failures(validate_profile(&profile))
+            .iter()
+            .any(|message| message.contains("only for [secrets.*]")));
+    }
+
+    #[test]
+    fn config_env_cannot_restore_a_from_env_variable() {
+        let profile = from_env_profile(
+            "[secrets.GH_TOKEN]\nfrom_env = \"GITHUB_TOKEN\"\nhosts = [\"api.github.com\"]\n\n[config_env]\nGITHUB_TOKEN = \"x\"\n",
+        );
+        assert!(!failures(validate_config_env(&profile)).is_empty());
     }
 }

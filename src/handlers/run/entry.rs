@@ -780,6 +780,9 @@ pub struct HandleRunArgs {
     pub audit_log: Option<super::proxy::ProxyAuditLog>,
     /// Maps fetched source secret names to the names exposed to the child.
     pub secret_bindings: HashMap<String, String>,
+    /// `from_env` values read from the host, named by their source variable
+    /// like fetched secrets. They join whatever the store returns.
+    pub env_secrets: Vec<SecretWithoutComment>,
     /// Allows a profile file to override values fetched from project/environment.
     pub allow_file_override: bool,
     pub only: Vec<String>,
@@ -814,6 +817,7 @@ pub async fn handle_load_env_run(args: HandleRunArgs) -> anyhow::Result<()> {
         sandbox,
         audit_log,
         secret_bindings,
+        env_secrets,
         allow_file_override,
         config_file,
         file,
@@ -868,7 +872,7 @@ pub async fn handle_load_env_run(args: HandleRunArgs) -> anyhow::Result<()> {
     let egress_only = proxy_policy
         .as_ref()
         .is_some_and(|policy| policy.strict_deny)
-        && secret_bindings.is_empty()
+        && only.is_empty()
         && file.is_none()
         && project.is_none()
         && environment.is_none();
@@ -894,6 +898,7 @@ pub async fn handle_load_env_run(args: HandleRunArgs) -> anyhow::Result<()> {
             hooks,
             Some(api_key.clone()),
             local_session,
+            &env_secrets,
         )
         .await;
     }
@@ -1345,6 +1350,7 @@ pub async fn handle_load_env_run(args: HandleRunArgs) -> anyhow::Result<()> {
             hooks,
             Some(api_key.clone()),
             local_session,
+            &env_secrets,
         )
         .await?;
 
@@ -1388,6 +1394,7 @@ pub async fn handle_load_env_run(args: HandleRunArgs) -> anyhow::Result<()> {
             hooks,
             Some(api_key.clone()),
             local_session,
+            &env_secrets,
         )
         .await?;
         return Ok(());
@@ -1548,6 +1555,7 @@ pub async fn handle_load_env_run(args: HandleRunArgs) -> anyhow::Result<()> {
                             hooks,
                             Some(api_key.clone()),
                             local_session,
+                            &env_secrets,
                         )
                         .await?;
                     } else {
@@ -1583,6 +1591,7 @@ pub async fn handle_load_env_run(args: HandleRunArgs) -> anyhow::Result<()> {
                         hooks,
                         Some(api_key.clone()),
                         local_session,
+                        &env_secrets,
                     )
                     .await?;
                 }
@@ -1696,7 +1705,12 @@ async fn handle_run(
     hooks: crate::models::agent::EnabledHooks,
     hook_api_key: Option<String>,
     local_session: Option<crate::handlers::agent::sessions::LocalAgentSessionGuard>,
+    env_secrets: &[SecretWithoutComment],
 ) -> anyhow::Result<()> {
+    // A store secret that shares a `from_env` variable's name never wins:
+    // the binding names the host value.
+    secrets.retain(|secret| !env_secrets.iter().any(|env| env.name == secret.name));
+    secrets.extend(env_secrets.iter().cloned());
     apply_secret_bindings(&mut secrets, secret_bindings);
     let secrets_hash_map = if secret_bindings.is_empty() {
         env::expand_and_inject_env(&mut secrets)

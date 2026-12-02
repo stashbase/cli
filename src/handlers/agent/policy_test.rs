@@ -360,6 +360,7 @@ mod tests {
                         paths: vec!["/user".to_owned()],
                     }],
                     from: None,
+                    from_env: None,
                     env: None,
                     placeholder: None,
                     header: None,

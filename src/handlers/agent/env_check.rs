@@ -86,7 +86,7 @@ pub(crate) fn conflicting_binding(profile: &AgentProfile, name: &str) -> Option<
         for binding_name in binding_names {
             let binding = &bindings[binding_name];
             let env = binding.env.as_deref().unwrap_or(binding_name);
-            let from = binding.from.as_deref().unwrap_or(binding_name);
+            let from = binding.source_name(binding_name);
             // Case-insensitive: Windows treats `github_token` and
             // `GITHUB_TOKEN` as the same variable.
             if env.eq_ignore_ascii_case(name) || from.eq_ignore_ascii_case(name) {
@@ -301,7 +301,7 @@ pub(crate) fn credential_looking_inherited_env(
         .flat_map(|(name, binding)| {
             [
                 binding.env.as_deref().unwrap_or(name),
-                binding.from.as_deref().unwrap_or(name),
+                binding.source_name(name),
             ]
         })
         .chain(profile.config_env.keys().map(String::as_str))

@@ -2487,6 +2487,7 @@ rules = [
             hosts: Vec::new(),
             rules: Vec::new(),
             from: None,
+            from_env: None,
             env: Some("GITHUB_PAT_TOKEN".to_owned()),
             placeholder: None,
             header: None,
