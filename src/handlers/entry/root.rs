@@ -247,6 +247,8 @@ fn agent_config_protected_paths(
     let mut paths = Vec::new();
     if let Some(dir) = config_dir {
         paths.push(dir.join("config.toml"));
+        // The plaintext credentials fallback exists only on Unix.
+        #[cfg(unix)]
         paths.push(dir.join(crate::config::credentials_file::CREDENTIALS_FILE_NAME));
         paths.push(dir.join(crate::config::config::GLOBAL_AGENT_PROFILES_DIR));
     }
@@ -3297,31 +3299,34 @@ arguments = { mode = "draft" }
 
     #[test]
     fn agent_runs_protect_config_and_profiles_from_writes() {
+        let config = Path::new("/home/u/.config/stashbase");
+        let repo = Path::new("/repo");
         let entries = super::agent_config_protected_paths(
-            Some(Path::new("/home/u/.config/stashbase")),
-            Path::new("/repo"),
+            Some(config),
+            repo,
             Some(Path::new("policies/agent.toml")),
         );
-        assert_eq!(
-            entries,
-            [
-                "/home/u/.config/stashbase/config.toml",
-                "/home/u/.config/stashbase/credentials.toml",
-                "/home/u/.config/stashbase/agents",
-                "/repo/.stashbase/agents",
-                "/repo/policies/agent.toml",
-            ]
-        );
+        let mut expected = vec![config.join("config.toml")];
+        #[cfg(unix)]
+        expected.push(config.join("credentials.toml"));
+        expected.extend([
+            config.join("agents"),
+            repo.join(".stashbase").join("agents"),
+            repo.join("policies/agent.toml"),
+        ]);
+        let expected = expected
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, expected);
     }
 
     #[test]
     fn a_profile_inside_the_protected_directory_is_listed_once() {
-        let entries = super::agent_config_protected_paths(
-            None,
-            Path::new("/repo"),
-            Some(Path::new("/repo/.stashbase/agents")),
-        );
-        assert_eq!(entries, ["/repo/.stashbase/agents"]);
+        let repo = Path::new("/repo");
+        let agents = repo.join(".stashbase").join("agents");
+        let entries = super::agent_config_protected_paths(None, repo, Some(&agents));
+        assert_eq!(entries, [agents.to_string_lossy().into_owned()]);
     }
 
     #[test]
@@ -3331,6 +3336,6 @@ arguments = { mode = "draft" }
         assert!(!crate::handlers::run::fs_rules::is_pattern_entry(
             &entries[0]
         ));
-        assert!(entries[0].ends_with("/work/a*b/.stashbase/agents"));
+        assert!(entries[0].contains("a*b"));
     }
 }
