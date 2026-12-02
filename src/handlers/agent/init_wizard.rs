@@ -27,6 +27,16 @@ pub enum CodingAgent {
 }
 
 impl CodingAgent {
+    /// The agent a command starts, from its file name: `claude` and
+    /// `codex` are known; anything else is "Other" with that command.
+    pub fn from_command(command: &str) -> Self {
+        match command_name(command).as_str() {
+            "claude" => Self::ClaudeCode,
+            "codex" => Self::Codex,
+            _ => Self::Other(command.to_owned()),
+        }
+    }
+
     pub fn command(&self) -> &str {
         match self {
             Self::ClaudeCode => "claude",
@@ -51,6 +61,17 @@ impl CodingAgent {
             Self::Codex => "Codex",
             Self::Other(command) => command,
         }
+    }
+}
+
+/// A command's file name without its directory or a Windows `.exe`.
+pub fn command_name(command: &str) -> String {
+    let name = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        name[..name.len() - 4].to_owned()
+    } else {
+        name.to_owned()
     }
 }
 
@@ -246,6 +267,13 @@ pub struct WizardOutcome {
 
 pub struct WizardTargets<'a> {
     pub preset_global: bool,
+    /// The agent, already known from `agent run <agent>`: its step is skipped.
+    pub preset_agent: Option<CodingAgent>,
+    /// The profile name, already known: its step is skipped. The profile
+    /// must not exist yet (callers create it only when none was found).
+    pub preset_name: Option<String>,
+    /// Which location the "Save the profile" step selects by default.
+    pub default_global: bool,
     pub force: bool,
     pub resolve: &'a dyn Fn(&str, bool) -> Result<PathBuf>,
     pub display: &'a dyn Fn(&Path, bool) -> String,
@@ -261,19 +289,26 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
     );
 
     // 1. Coding agent.
-    let Some(agent_index) = select(
-        &theme,
-        "Coding agent",
-        &["Claude Code", "Codex", "Other"],
-        0,
-    )?
-    else {
-        return Ok(None);
-    };
-    let agent = match agent_index {
-        0 => CodingAgent::ClaudeCode,
-        1 => CodingAgent::Codex,
-        _ => CodingAgent::Other(text(&theme, "Command that starts the agent", None, false)?),
+    let agent = match targets.preset_agent.clone() {
+        Some(agent) => agent,
+        None => {
+            let Some(agent_index) = select(
+                &theme,
+                "Coding agent",
+                &["Claude Code", "Codex", "Other"],
+                0,
+            )?
+            else {
+                return Ok(None);
+            };
+            match agent_index {
+                0 => CodingAgent::ClaudeCode,
+                1 => CodingAgent::Codex,
+                _ => {
+                    CodingAgent::Other(text(&theme, "Command that starts the agent", None, false)?)
+                }
+            }
+        }
     };
 
     // 2. Credentials.
@@ -395,39 +430,44 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
                 "In this repository (.stashbase/agents)",
                 "Globally (usable from any directory)",
             ],
-            0,
+            usize::from(targets.default_global),
         )? {
             Some(index) => index == 1,
             None => return Ok(None),
         }
     };
     let mut default_name = agent.command().to_string();
-    let (profile, path, overwrite) = loop {
-        let name = text(&theme, "Profile name", Some(&default_name), false)?;
-        if let Err(error) = (targets.validate_name)(&name) {
-            println!("{error}");
-            continue;
-        }
+    let (profile, path, overwrite) = if let Some(name) = targets.preset_name.clone() {
         let path = (targets.resolve)(&name, global)?;
-        if !path.exists() {
-            break (name, path, false);
-        }
-        if targets.force {
-            break (name, path, true);
-        }
-        let shown = (targets.display)(&path, global);
-        match select(
-            &theme,
-            &format!("{shown} already exists"),
-            &["Choose a different name", "Overwrite it", "Cancel"],
-            0,
-        )? {
-            Some(0) => default_name = format!("{name}-2"),
-            Some(1) if confirm(&theme, &format!("Replace {shown}?"), false)? == Some(true) => {
-                break (name, path, true)
+        (name, path, false)
+    } else {
+        loop {
+            let name = text(&theme, "Profile name", Some(&default_name), false)?;
+            if let Err(error) = (targets.validate_name)(&name) {
+                println!("{error}");
+                continue;
             }
-            Some(1) => {}
-            _ => return Ok(None),
+            let path = (targets.resolve)(&name, global)?;
+            if !path.exists() {
+                break (name, path, false);
+            }
+            if targets.force {
+                break (name, path, true);
+            }
+            let shown = (targets.display)(&path, global);
+            match select(
+                &theme,
+                &format!("{shown} already exists"),
+                &["Choose a different name", "Overwrite it", "Cancel"],
+                0,
+            )? {
+                Some(0) => default_name = format!("{name}-2"),
+                Some(1) if confirm(&theme, &format!("Replace {shown}?"), false)? == Some(true) => {
+                    break (name, path, true)
+                }
+                Some(1) => {}
+                _ => return Ok(None),
+            }
         }
     };
 

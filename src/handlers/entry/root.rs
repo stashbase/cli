@@ -251,6 +251,7 @@ fn agent_config_protected_paths(
         #[cfg(unix)]
         paths.push(dir.join(crate::config::credentials_file::CREDENTIALS_FILE_NAME));
         paths.push(dir.join(crate::config::config::GLOBAL_AGENT_PROFILES_DIR));
+        paths.push(dir.join(crate::handlers::agent::run_target::TRUSTED_PROFILES_FILE));
     }
     paths.push(cwd.join(".stashbase").join("agents"));
     if let Some(profile) = profile_path {
@@ -278,6 +279,96 @@ fn real_path(path: &Path) -> Option<std::path::PathBuf> {
         let parent = path.parent()?.canonicalize().ok()?;
         Some(parent.join(path.file_name()?))
     })
+}
+
+enum RunProfileLookup {
+    Found(Box<config::SelectedAgentProfile>),
+    Missing,
+    Cancelled,
+}
+
+fn is_interactive(raw_output: bool) -> bool {
+    use std::io::IsTerminal;
+    !raw_output && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// The run's profile, created with the wizard when `agent run <agent>`
+/// finds none and a person is at the terminal. An explicit `--profile` that
+/// doesn't exist is usually a typo, so it never starts the wizard.
+fn lookup_run_profile(
+    agent_run: &crate::cmd::agent::AgentRunCommand,
+    implicit_profile: bool,
+    raw_output: bool,
+) -> anyhow::Result<RunProfileLookup> {
+    if let Some(selected) =
+        config::select_agent_profile(&agent_run.profile, agent_run.profile_source)?
+    {
+        return Ok(RunProfileLookup::Found(Box::new(selected)));
+    }
+    if !implicit_profile || agent_run.policy_file.is_some() || !is_interactive(raw_output) {
+        return Ok(RunProfileLookup::Missing);
+    }
+    let agent = agent_run
+        .command
+        .first()
+        .map(String::as_str)
+        .unwrap_or_default();
+    let Some(shown) =
+        crate::handlers::agent::init::create_profile_for_run(agent, &agent_run.profile)?
+    else {
+        return Ok(RunProfileLookup::Cancelled);
+    };
+    println!(
+        "Saved profile '{}' to {shown}. Starting {agent}...\n",
+        agent_run.profile
+    );
+    Ok(
+        config::select_agent_profile(&agent_run.profile, agent_run.profile_source)?
+            .map_or(RunProfileLookup::Missing, |selected| {
+                RunProfileLookup::Found(Box::new(selected))
+            }),
+    )
+}
+
+/// Asks once before a repository's profile runs through `agent run <agent>`,
+/// and remembers the answer for this exact file content.
+fn confirm_repository_profile(path: &Path, raw_output: bool) -> anyhow::Result<bool> {
+    use crate::handlers::agent::run_target;
+    let contents = std::fs::read(path)
+        .with_context(|| format!("Could not read agent profile '{}'.", path.display()))?;
+    let store = run_target::trusted_profiles_store()?;
+    let shown = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| {
+            path.strip_prefix(cwd)
+                .ok()
+                .map(|relative| format!("./{}", relative.display()))
+        })
+        .unwrap_or_else(|| path.display().to_string());
+    if run_target::is_trusted(&store, path, &contents) {
+        return Ok(true);
+    }
+    if !is_interactive(raw_output) {
+        eprintln!(
+            "This repository's agent profile {shown} hasn't been confirmed. Run the command once in a terminal to confirm it, or pass --profile."
+        );
+        return Ok(false);
+    }
+    let confirmed = dialoguer::Confirm::with_theme(&dialoguer::theme::ColorfulTheme::default())
+        .with_prompt(format!(
+            "Use the agent profile from this repository ({shown})? It decides what the agent can reach."
+        ))
+        .default(false)
+        .interact_opt()?
+        == Some(true);
+    if confirmed {
+        run_target::remember_trusted(&store, path, &contents)?;
+    } else {
+        eprintln!(
+            "Not using the repository profile. Review it, or pass --profile to choose another."
+        );
+    }
+    Ok(confirmed)
 }
 
 fn secret_child_name(
@@ -977,7 +1068,28 @@ pub async fn handle_cli(args: Cli) -> Exit {
                 AgentSubcommand::Profiles(agent_profiles) => {
                     handle_agent_profiles_command(agent_profiles, silent, raw_output).into_exit()
                 }
-                AgentSubcommand::Run(agent_run) => async {
+                AgentSubcommand::Run(mut agent_run) => async {
+                    // `agent run <agent>`: the profile is named after the agent
+                    // (or the --policy-file), and a missing one is created.
+                    let implicit_profile = agent_run.profile.is_empty();
+                    if implicit_profile {
+                        let agent = agent_run.command.first().cloned().unwrap_or_default();
+                        agent_run.profile = crate::handlers::agent::run_target::implicit_profile_name(
+                            &agent,
+                            agent_run.policy_file.as_deref(),
+                        )?;
+                        if !silent {
+                            let options = crate::handlers::agent::run_target::misplaced_run_options(
+                                &agent_run.command[1..],
+                            );
+                            if let Some(hint) = crate::handlers::agent::run_target::misplaced_options_hint(
+                                &crate::handlers::agent::init_wizard::command_name(&agent),
+                                &options,
+                            ) {
+                                eprintln!("{hint}");
+                            }
+                        }
+                    }
                     if agent_run.ssh.is_some() {
                         return crate::handlers::ssh::handle_ssh_agent_run(&agent_run, silent);
                     }
@@ -996,20 +1108,35 @@ pub async fn handle_cli(args: Cli) -> Exit {
                                 Some(profile.path),
                                 Some(profile.source),
                             ),
-                            None => match config::select_agent_profile(
-                                &agent_run.profile,
-                                agent_run.profile_source,
+                            None => match lookup_run_profile(
+                                &agent_run,
+                                implicit_profile,
+                                raw_output,
                             )? {
-                                Some(selected) => (
+                                RunProfileLookup::Cancelled => {
+                                    eprintln!("Cancelled. No profile was written.");
+                                    return Ok(Exit::code(130));
+                                }
+                                RunProfileLookup::Missing => (None, None, None, None),
+                                RunProfileLookup::Found(selected) => (
                                     Some(selected.loaded.profile),
                                     selected.from_directory.then(|| selected.loaded.source.clone()),
                                     Some(selected.loaded.path),
                                     Some(selected.loaded.source),
                                 ),
-                                None => (None, None, None, None),
                             },
                         };
                     let loaded_from_directory = directory_source.is_some();
+                    // A repository's profile reached through the short form is
+                    // confirmed once per content, since typing the agent's name
+                    // alone no longer says which profile runs.
+                    if implicit_profile && loaded_from_directory {
+                        if let Some(path) = profile_path.as_deref() {
+                            if !confirm_repository_profile(path, raw_output)? {
+                                return Ok(Exit::failed(ErrorKind::Validation));
+                            }
+                        }
+                    }
 
                     let Some(mut profile) = profile else {
                         let source = match agent_run.profile_source {
@@ -1021,6 +1148,14 @@ pub async fn handle_cli(args: Cli) -> Exit {
                             "Agent profile '{}' was not found in the {source} config.",
                             agent_run.profile,
                         );
+                        let agent = agent_run.command.first().map(String::as_str).unwrap_or("<agent>");
+                        if implicit_profile {
+                            eprintln!(
+                                "Create it by running 'stashbase agent run {agent}' in a terminal, or with 'stashbase agent init'."
+                            );
+                        } else {
+                            eprintln!("Create it with 'stashbase agent init'.");
+                        }
                         return Ok(Exit::failed(ErrorKind::Validation));
                     };
 
@@ -3325,6 +3460,7 @@ arguments = { mode = "draft" }
         expected.push(config.join("credentials.toml"));
         expected.extend([
             config.join("agents"),
+            config.join("trusted-profiles.json"),
             repo.join(".stashbase").join("agents"),
             repo.join("policies/agent.toml"),
         ]);

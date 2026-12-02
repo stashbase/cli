@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod policy;
 pub mod policy_test;
 pub mod profiles;
+pub mod run_target;
 pub mod sessions;
 pub mod validate;
 pub mod worktrees;

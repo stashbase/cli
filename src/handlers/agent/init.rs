@@ -113,6 +113,9 @@ fn run_interactive(global: bool, force: bool, json: bool) -> Result<()> {
     }
     let outcome = run_wizard(WizardTargets {
         preset_global: global,
+        preset_agent: None,
+        preset_name: None,
+        default_global: false,
         force,
         resolve: &profile_path,
         display: &shown_path,
@@ -132,11 +135,45 @@ fn run_interactive(global: bool, force: bool, json: bool) -> Result<()> {
     };
     println!("{verb} agent profile: {shown}");
     println!("Edit it any time to add rules, MCP servers or hooks.");
-    println!(
-        "\nStart the agent:\n  stashbase agent run --profile {} -- {}",
-        outcome.profile, outcome.agent_command
-    );
+    if outcome.profile == super::init_wizard::command_name(&outcome.agent_command) {
+        println!(
+            "\nStart the agent:\n  stashbase agent run {}",
+            outcome.agent_command
+        );
+    } else {
+        println!(
+            "\nStart the agent:\n  stashbase agent run --profile {} -- {}",
+            outcome.profile, outcome.agent_command
+        );
+    }
     Ok(())
+}
+
+/// The wizard for `agent run <agent>` when no profile named `profile`
+/// exists: the agent and name are already known, and the profile is saved
+/// globally unless the user picks this repository. Returns `None` when the
+/// user cancels; nothing is written then.
+pub fn create_profile_for_run(agent_command: &str, profile: &str) -> Result<Option<String>> {
+    validate_profile_name(profile)?;
+    println!(
+        "No agent profile '{profile}' yet. Let's create one: Enter accepts the safe defaults, Esc cancels.\n"
+    );
+    let outcome = run_wizard(WizardTargets {
+        preset_global: false,
+        preset_agent: Some(super::init_wizard::CodingAgent::from_command(agent_command)),
+        preset_name: Some(profile.to_owned()),
+        default_global: true,
+        force: false,
+        resolve: &profile_path,
+        display: &shown_path,
+        validate_name: &validate_profile_name,
+    })?;
+    let Some(outcome) = outcome else {
+        let _ = dialoguer::console::Term::stdout().show_cursor();
+        return Ok(None);
+    };
+    write_profile(&outcome.path, &outcome.contents)?;
+    Ok(Some(shown_path(&outcome.path, outcome.global)))
 }
 
 fn profile_path(profile: &str, global: bool) -> Result<PathBuf> {

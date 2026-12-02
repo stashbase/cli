@@ -321,11 +321,13 @@ pub struct AgentProfilesShowCommand {
 
 #[derive(Debug, Args)]
 #[command(
-    override_usage = "agent run --profile <PROFILE> [--profile-source <auto|global|directory>] -- <COMMAND> [ARGS]..."
+    override_usage = "agent run [OPTIONS] <AGENT> [ARGS]...\n       agent run --profile <PROFILE> [OPTIONS] -- <COMMAND> [ARGS]..."
 )]
 pub struct AgentRunCommand {
-    /// Trusted agent profile from the Stashbase config file
-    #[arg(long)]
+    /// Agent profile to use. Defaults to the agent's name (`claude` uses the
+    /// profile `claude`), or the file name with `--policy-file`. Without
+    /// `--profile`, a missing profile is created interactively.
+    #[arg(long, default_value = "", hide_default_value = true)]
     pub profile: String,
 
     /// Where to load the agent profile from
@@ -439,8 +441,9 @@ pub struct AgentRunCommand {
     )]
     pub audit_log: bool,
 
-    /// Command to run
-    #[clap(num_args = 1..)]
+    /// The agent command and its arguments. Everything after the agent's
+    /// name is passed to it, so stashbase options go before it.
+    #[clap(num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
 }
 
