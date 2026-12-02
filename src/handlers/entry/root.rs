@@ -233,6 +233,39 @@ fn is_toml_bare_key(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
+/// The paths an agent run never lets the agent write, so it can't change
+/// what its next run is allowed to do: the global `config.toml`,
+/// `credentials.toml` and `agents/` profiles, the repository's
+/// `.stashbase/agents/` profiles, and the profile file this run loaded
+/// (which may be anywhere with `--policy-file`). Missing paths are fine:
+/// the sandboxes skip them.
+fn agent_config_protected_paths(
+    config_dir: Option<&Path>,
+    cwd: &Path,
+    profile_path: Option<&Path>,
+) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(dir) = config_dir {
+        paths.push(dir.join("config.toml"));
+        // The plaintext credentials fallback exists only on Unix.
+        #[cfg(unix)]
+        paths.push(dir.join(crate::config::credentials_file::CREDENTIALS_FILE_NAME));
+        paths.push(dir.join(crate::config::config::GLOBAL_AGENT_PROFILES_DIR));
+    }
+    paths.push(cwd.join(".stashbase").join("agents"));
+    if let Some(profile) = profile_path {
+        paths.push(cwd.join(profile));
+    }
+    let mut entries = Vec::new();
+    for path in paths {
+        let entry = crate::handlers::run::fs_rules::literal_entry(&path.to_string_lossy());
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    }
+    entries
+}
+
 fn secret_child_name(
     name: &str,
     binding: &crate::models::agent::AgentBindingProfile,
@@ -1153,7 +1186,7 @@ pub async fn handle_cli(args: Cli) -> Exit {
                         return Ok(Exit::failed(ErrorKind::Validation));
                     }
 
-                    let policy = ProxyPolicy {
+                    let mut policy = ProxyPolicy {
                         secret_policies: profile
                             .secrets
                             .bindings
@@ -1241,6 +1274,19 @@ pub async fn handle_cli(args: Cli) -> Exit {
                         stdio_mcp_servers: stdio_mcp_servers(&profile),
                     };
                     let policy_fingerprint = policy.fingerprint();
+                    // Added after the fingerprint: these are this machine's
+                    // paths, the same for every profile, and not part of the
+                    // profile's policy. Always on, like `credentials.toml`
+                    // being unreadable: the agent must not be able to edit
+                    // the profile or config its next run will load.
+                    let config_dir = crate::config::config::get_config_path()
+                        .ok()
+                        .and_then(|path| path.parent().map(Path::to_path_buf));
+                    policy.denied_write_paths.extend(agent_config_protected_paths(
+                        config_dir.as_deref(),
+                        &std::env::current_dir()?,
+                        profile_path.as_deref(),
+                    ));
                     let profile_source = profile_source
                         .clone()
                         .context("Agent profile source is unavailable")?;
@@ -3249,5 +3295,47 @@ arguments = { mode = "draft" }
             super::CredentialSource::Profile.profile_display("acme"),
             "acme"
         );
+    }
+
+    #[test]
+    fn agent_runs_protect_config_and_profiles_from_writes() {
+        let config = Path::new("/home/u/.config/stashbase");
+        let repo = Path::new("/repo");
+        let entries = super::agent_config_protected_paths(
+            Some(config),
+            repo,
+            Some(Path::new("policies/agent.toml")),
+        );
+        let mut expected = vec![config.join("config.toml")];
+        #[cfg(unix)]
+        expected.push(config.join("credentials.toml"));
+        expected.extend([
+            config.join("agents"),
+            repo.join(".stashbase").join("agents"),
+            repo.join("policies/agent.toml"),
+        ]);
+        let expected = expected
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, expected);
+    }
+
+    #[test]
+    fn a_profile_inside_the_protected_directory_is_listed_once() {
+        let repo = Path::new("/repo");
+        let agents = repo.join(".stashbase").join("agents");
+        let entries = super::agent_config_protected_paths(None, repo, Some(&agents));
+        assert_eq!(entries, [agents.to_string_lossy().into_owned()]);
+    }
+
+    #[test]
+    fn protected_paths_with_glob_characters_stay_literal() {
+        let entries = super::agent_config_protected_paths(None, Path::new("/work/a*b"), None);
+        assert_eq!(entries.len(), 1);
+        assert!(!crate::handlers::run::fs_rules::is_pattern_entry(
+            &entries[0]
+        ));
+        assert!(entries[0].contains("a*b"));
     }
 }
