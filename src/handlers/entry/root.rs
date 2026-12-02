@@ -258,12 +258,26 @@ fn agent_config_protected_paths(
     }
     let mut entries = Vec::new();
     for path in paths {
-        let entry = crate::handlers::run::fs_rules::literal_entry(&path.to_string_lossy());
-        if !entries.contains(&entry) {
-            entries.push(entry);
+        // The macOS sandbox matches real paths, so a config directory reached
+        // through a symlink (a linked home, XDG_CONFIG_HOME) is denied by its
+        // resolved path too.
+        for path in [Some(path.clone()), real_path(&path)].into_iter().flatten() {
+            let entry = crate::handlers::run::fs_rules::literal_entry(&path.to_string_lossy());
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
         }
     }
     entries
+}
+
+/// `path` with symlinks resolved. A path that doesn't exist yet resolves
+/// through its parent, so a file created later is still covered.
+fn real_path(path: &Path) -> Option<std::path::PathBuf> {
+    path.canonicalize().ok().or_else(|| {
+        let parent = path.parent()?.canonicalize().ok()?;
+        Some(parent.join(path.file_name()?))
+    })
 }
 
 fn secret_child_name(
@@ -3337,5 +3351,32 @@ arguments = { mode = "draft" }
             &entries[0]
         ));
         assert!(entries[0].contains("a*b"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_config_behind_a_symlink_is_denied_by_its_real_path() {
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("stashbase-link-{}", uuid::Uuid::new_v4()));
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("agents")).unwrap();
+        std::os::unix::fs::symlink(&real, base.join("link")).unwrap();
+
+        let entries =
+            super::agent_config_protected_paths(Some(&base.join("link")), Path::new("/repo"), None);
+
+        let real_entry = |name: &str| real.join(name).to_string_lossy().into_owned();
+        // Existing (`agents`) and not yet created (`config.toml`) paths both resolve.
+        assert!(entries.contains(&real_entry("agents")), "{entries:?}");
+        assert!(entries.contains(&real_entry("config.toml")), "{entries:?}");
+        let linked = base
+            .join("link")
+            .join("agents")
+            .to_string_lossy()
+            .into_owned();
+        assert!(entries.contains(&linked), "{entries:?}");
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
