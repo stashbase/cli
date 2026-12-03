@@ -959,7 +959,23 @@ pub(crate) fn denied_file_rules(
                     } else {
                         "subpath"
                     };
-                    format!("({matcher} \"{}\")", escape_sbpl_path(&path))
+                    // Seatbelt matches resolved paths, so a rule written
+                    // through a symlink (`/tmp` on macOS, a linked dotfile
+                    // folder) would match nothing. Deny the real path too.
+                    let mut paths = vec![path.clone()];
+                    if let Some(real) = real_path(Path::new(&path)) {
+                        let real = real.to_string_lossy().into_owned();
+                        if real != path {
+                            paths.push(real);
+                        }
+                    }
+                    for path in paths {
+                        rules.push(format!(
+                            "(deny {operation} ({matcher} \"{}\"))",
+                            escape_sbpl_path(&path)
+                        ));
+                    }
+                    continue;
                 }
                 super::fs_rules::FsRule::Pattern { regex, .. } => {
                     format!("(regex \"{}\")", escape_sbpl_path(&regex))
@@ -975,6 +991,17 @@ pub(crate) fn denied_file_rules(
     } else {
         Ok(format!("\n            {}", rules.join("\n            ")))
     }
+}
+
+/// `path` with symlinks resolved. A path that doesn't exist yet resolves
+/// through its nearest existing ancestor, so a file created later is covered.
+#[cfg(target_os = "macos")]
+fn real_path(path: &Path) -> Option<PathBuf> {
+    if let Ok(real) = path.canonicalize() {
+        return Some(real);
+    }
+    let parent = real_path(path.parent()?)?;
+    Some(parent.join(path.file_name()?))
 }
 
 #[cfg(unix)]
@@ -2443,5 +2470,47 @@ mod tests {
         assert!(denied.is_empty());
         assert!(warning.contains("/home/dev/.config/stashbase/credentials.toml"));
         assert!(warning.contains("no bubblewrap"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn deny_rules_through_a_symlink_also_deny_the_real_path() {
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("stashbase-deny-link-{}", uuid::Uuid::new_v4()));
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("token"), "secret").unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let rules = super::denied_file_rules(
+            &[link.to_string_lossy().into_owned()],
+            &[link.join("later.txt").to_string_lossy().into_owned()],
+            &base,
+        )
+        .unwrap();
+
+        let rule = |operation: &str, matcher: &str, path: &std::path::Path| {
+            format!(
+                "(deny {operation} ({matcher} \"{}\"))",
+                escape_sbpl_path(&path.to_string_lossy())
+            )
+        };
+        assert!(
+            rules.contains(&rule("file-read*", "subpath", &link)),
+            "{rules}"
+        );
+        assert!(
+            rules.contains(&rule("file-read*", "subpath", &real)),
+            "{rules}"
+        );
+        // A file that doesn't exist yet resolves through its parent.
+        assert!(
+            rules.contains(&rule("file-write*", "subpath", &real.join("later.txt"))),
+            "{rules}"
+        );
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
