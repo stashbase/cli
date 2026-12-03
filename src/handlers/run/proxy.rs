@@ -552,6 +552,83 @@ impl ProxyAuditLog {
     }
 }
 
+/// Where a redaction in a response is recorded.
+struct RedactionAudit {
+    audit_log: Option<ProxyAuditLog>,
+    host: Option<String>,
+    method: Method,
+    secret_name: Option<String>,
+    status: StatusCode,
+    request_id: String,
+}
+
+impl RedactionAudit {
+    fn record(&self) {
+        if let Some(audit_log) = &self.audit_log {
+            audit_log.record(
+                "credential_redacted",
+                self.host.as_deref(),
+                Some(&self.method),
+                self.secret_name.as_deref(),
+                Some(self.status),
+                None,
+                Some(&self.request_id),
+            );
+        }
+    }
+}
+
+type ResponseStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+
+/// `inner` with real credential values replaced by their placeholders. The
+/// redaction is recorded once, when the body ends.
+fn redact_stream(
+    inner: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+    redactor: Option<Arc<super::redact::Redactor>>,
+    audit: RedactionAudit,
+) -> ResponseStream {
+    let Some(redactor) = redactor else {
+        return Box::pin(inner);
+    };
+    let state = (
+        Box::pin(inner) as ResponseStream,
+        super::redact::StreamRedactor::new(redactor),
+        audit,
+        false,
+    );
+    Box::pin(futures_util::stream::unfold(
+        state,
+        |(mut inner, mut redactor, audit, done)| async move {
+            if done {
+                return None;
+            }
+            loop {
+                match inner.next().await {
+                    Some(Ok(chunk)) => {
+                        let output = redactor.push(&chunk);
+                        if !output.is_empty() {
+                            return Some((Ok(output), (inner, redactor, audit, false)));
+                        }
+                    }
+                    Some(Err(error)) => {
+                        return Some((Err(error), (inner, redactor, audit, true)));
+                    }
+                    None => {
+                        let tail = redactor.finish();
+                        if redactor.matched {
+                            audit.record();
+                        }
+                        if tail.is_empty() {
+                            return None;
+                        }
+                        return Some((Ok(tail), (inner, redactor, audit, true)));
+                    }
+                }
+            }
+        },
+    ))
+}
+
 /// Counts response data as Hyper relays it to the child, then records the final
 /// audit event on normal completion or early stream drop.
 struct AuditedResponseStream {
@@ -1194,6 +1271,9 @@ struct ProxyState {
     /// The address this proxy listens on, so a request addressed to the proxy
     /// itself is refused instead of forwarded back into it.
     listen_address: std::net::SocketAddr,
+    /// Replaces real credential values the upstream echoes back in a
+    /// response. `None` when no value is held locally (remote sessions).
+    redactor: Option<Arc<super::redact::Redactor>>,
 }
 
 impl ProxyState {
@@ -1475,7 +1555,7 @@ impl Proxy {
             .await
             .with_context(|| format!("failed to bind credential proxy to {bind_address}"))?;
         let address = listener.local_addr()?;
-        let placeholders = if remote.is_some() {
+        let placeholders: HashMap<String, String> = if remote.is_some() {
             secrets
                 .into_iter()
                 .map(|(_name, placeholder)| (placeholder, String::new()))
@@ -1532,7 +1612,9 @@ impl Proxy {
         };
         let revocation_path = Arc::new(RwLock::new(None));
         let mcp_broker = Arc::new(RwLock::new(None));
+        let redactor = super::redact::Redactor::new(placeholders.iter()).map(Arc::new);
         let state = ProxyState {
+            redactor,
             secrets: Arc::new(placeholders),
             policy,
             // Forwarding must never use proxy variables inherited by Stashbase itself.
@@ -2712,6 +2794,13 @@ fn proxy_request(
             },
             None => state.client.clone(),
         };
+        // Let the client negotiate an encoding it can decode, so a response
+        // to an injected credential can be read and redacted. (`reqwest`
+        // decompresses only when it set Accept-Encoding itself.)
+        let redactor = state.redactor.clone();
+        if redactor.is_some() && secret_name.is_some() {
+            headers.remove(hyper::header::ACCEPT_ENCODING);
+        }
         match client
             .request(method.clone(), destination_url)
             .headers(headers)
@@ -2722,6 +2811,54 @@ fn proxy_request(
             Ok(upstream) => {
                 let status = upstream.status();
                 let mut headers = upstream.headers().clone();
+                // A body still encoded here (an encoding the client can't
+                // decode) can't be scanned for a reflected credential.
+                let encoded = headers
+                    .get(hyper::header::CONTENT_ENCODING)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| !value.trim().eq_ignore_ascii_case("identity"));
+                if redactor.is_some() && encoded && secret_name.is_some() {
+                    state.record_audit_with_request(
+                        &request_id,
+                        "credential_response_unreadable",
+                        host.as_deref(),
+                        Some(&method),
+                        secret_name.as_deref(),
+                        Some(StatusCode::BAD_GATEWAY),
+                        Some(started.elapsed()),
+                    );
+                    return Ok(proxy_error_response_with_id(
+                        StatusCode::BAD_GATEWAY,
+                        "proxy.response_not_inspectable",
+                        "The response to a request carrying a credential used a content encoding the Agent Proxy can't inspect",
+                        Some(&request_id),
+                    ));
+                }
+                let redactor = redactor.filter(|_| !encoded);
+                let redaction_audit = RedactionAudit {
+                    audit_log: state.audit_log.clone(),
+                    host: host.clone(),
+                    method: method.clone(),
+                    secret_name: secret_name.clone(),
+                    status,
+                    request_id: request_id.clone(),
+                };
+                if let Some(redactor) = &redactor {
+                    let mut redacted_headers = false;
+                    for value in headers.values_mut() {
+                        if let Some(clean) = redactor.redact(value.as_bytes()) {
+                            if let Ok(clean) = HeaderValue::from_bytes(&clean) {
+                                *value = clean;
+                                redacted_headers = true;
+                            }
+                        }
+                    }
+                    if redacted_headers {
+                        redaction_audit.record();
+                    }
+                    // Replacing a value changes the body's length.
+                    headers.remove(hyper::header::CONTENT_LENGTH);
+                }
                 let content_type = headers
                     .get(CONTENT_TYPE)
                     .and_then(|value| value.to_str().ok())
@@ -2755,6 +2892,16 @@ fn proxy_request(
                             ));
                         }
                     };
+                    let response_bytes = match redactor
+                        .as_ref()
+                        .and_then(|redactor| redactor.redact(&response_bytes))
+                    {
+                        Some(clean) => {
+                            redaction_audit.record();
+                            Bytes::from(clean)
+                        }
+                        None => response_bytes,
+                    };
                     request_bytes.fetch_add(response_bytes.len() as u64, Ordering::Relaxed);
                     headers.remove("content-length");
                     let mut response = Response::builder()
@@ -2772,7 +2919,7 @@ fn proxy_request(
                         "forwarded"
                     };
                     let filtered = McpToolsListSseStream::new(
-                        upstream.bytes_stream(),
+                        redact_stream(upstream.bytes_stream(), redactor, redaction_audit),
                         state.policy.clone(),
                         host.clone(),
                         mcp_path.clone(),
@@ -2809,7 +2956,7 @@ fn proxy_request(
                     action
                 };
                 let body = StreamBody::new(AuditedResponseStream::new(
-                    upstream.bytes_stream(),
+                    redact_stream(upstream.bytes_stream(), redactor, redaction_audit),
                     request_bytes,
                     state.audit_log.clone(),
                     request_id,
@@ -7954,6 +8101,7 @@ mod tests {
             stdio_mcp_servers: Default::default(),
         };
         let state = ProxyState {
+            redactor: None,
             secrets: Arc::new(HashMap::new()),
             policy,
             client: reqwest::Client::new(),
@@ -8008,6 +8156,7 @@ mod tests {
             stdio_mcp_servers: Default::default(),
         };
         let state = ProxyState {
+            redactor: None,
             secrets: Arc::new(HashMap::new()),
             policy,
             client: reqwest::Client::new(),
@@ -8110,6 +8259,115 @@ mod tests {
             authorization.await.unwrap().as_deref(),
             Some("Bearer real-token")
         );
+        proxy.stop().await;
+    }
+
+    /// An upstream that reflects the request's Authorization header in a
+    /// response header and body, like httpbin's `/headers`. With
+    /// `content_encoding`, it labels the body with that encoding.
+    async fn start_echo_backend(
+        content_encoding: Option<&'static str>,
+    ) -> (std::net::SocketAddr, oneshot::Receiver<Option<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accept_encoding, receiver) = oneshot::channel();
+        let accept_encoding = Arc::new(std::sync::Mutex::new(Some(accept_encoding)));
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = service_fn(move |request: Request<Incoming>| {
+                let header = |name| {
+                    request
+                        .headers()
+                        .get(name)
+                        .and_then(|value: &HeaderValue| value.to_str().ok())
+                        .map(str::to_owned)
+                };
+                let authorization = header(AUTHORIZATION).unwrap_or_default();
+                if let Some(sender) = accept_encoding.lock().unwrap().take() {
+                    let _ = sender.send(header(hyper::header::ACCEPT_ENCODING));
+                }
+                async move {
+                    let mut response = Response::builder()
+                        .status(StatusCode::OK)
+                        .header("x-echo", authorization.clone());
+                    if let Some(encoding) = content_encoding {
+                        response = response.header(hyper::header::CONTENT_ENCODING, encoding);
+                    }
+                    Ok::<_, Infallible>(
+                        response
+                            .body(Full::new(Bytes::from(format!(
+                                r#"{{"headers":{{"Authorization":"{authorization}"}}}}"#
+                            ))))
+                            .unwrap(),
+                    )
+                }
+            });
+            http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        });
+        (address, receiver)
+    }
+
+    #[tokio::test]
+    async fn redacts_a_credential_the_upstream_reflects() {
+        let (address, accept_encoding) = start_echo_backend(None).await;
+        let proxy = Proxy::start(
+            HashMap::from([("GH_TOKEN".to_owned(), "real-token-123".to_owned())]),
+            ProxyPolicy::permissive(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let response = proxy_client(&proxy)
+            .get(format!("http://{address}/headers"))
+            .header(AUTHORIZATION, "Bearer **STASHBASE_GH_TOKEN**")
+            .header(hyper::header::ACCEPT_ENCODING, "x-agent-only")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["x-echo"],
+            "Bearer **STASHBASE_GH_TOKEN**"
+        );
+        let body = response.text().await.unwrap();
+        assert!(!body.contains("real-token-123"), "{body}");
+        assert!(body.contains("Bearer **STASHBASE_GH_TOKEN**"), "{body}");
+        // The agent's Accept-Encoding is replaced with one the proxy decodes.
+        let accept_encoding = accept_encoding.await.unwrap().unwrap_or_default();
+        assert!(
+            !accept_encoding.contains("x-agent-only"),
+            "{accept_encoding}"
+        );
+        proxy.stop().await;
+    }
+
+    #[tokio::test]
+    async fn refuses_a_credential_response_it_cannot_decode() {
+        let (address, _) = start_echo_backend(Some("x-custom")).await;
+        let proxy = Proxy::start(
+            HashMap::from([("GH_TOKEN".to_owned(), "real-token-123".to_owned())]),
+            ProxyPolicy::permissive(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let response = proxy_client(&proxy)
+            .get(format!("http://{address}/headers"))
+            .header(AUTHORIZATION, "Bearer **STASHBASE_GH_TOKEN**")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = response.text().await.unwrap();
+        assert!(body.contains("proxy.response_not_inspectable"), "{body}");
+        assert!(!body.contains("real-token-123"), "{body}");
         proxy.stop().await;
     }
 

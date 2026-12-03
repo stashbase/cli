@@ -159,7 +159,7 @@ When you run `stashbase agent run --profile coding -- codex`, Stashbase:
 5. Requests to unapproved hosts are denied. Audit logs record every decision.
 6. The proxy stops and cleans up when Codex exits.
 
-This design keeps raw secrets out of the agent's process memory and environment variables. The proxy itself necessarily handles the real secret in memory. This makes it less likely the agent accidentally exposes credentials through its environment or logs, which contain only placeholders.
+This design keeps raw secrets out of the agent's process memory and environment variables. The proxy itself necessarily handles the real secret in memory. This makes it less likely the agent accidentally exposes credentials through its environment or logs, which contain only placeholders. If an approved API echoes a credential back, the proxy replaces it with its placeholder in the response (the raw value and its base64 and URL-encoded forms). It can't recognize a value the API changes in other ways, so only approve hosts you trust with the credential.
 
 ### Profile Syntax and Configuration
 
