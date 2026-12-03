@@ -1040,17 +1040,31 @@ done
                 .and_then(|text| text.trim().parse::<u64>().ok())
                 .unwrap_or(0)
         };
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let first = written();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let second = written();
+        // Poll rather than sleep a fixed time: a slow runner may take a while
+        // to start the server and fill the pipes.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while written() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the server never started"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         // Blocked once the server's stdout pipe and the agent pipe are full,
-        // instead of queueing every line in memory.
-        assert!(first > 0, "the server never started");
-        assert_eq!(
-            first, second,
-            "the server kept writing: {first} then {second} lines"
-        );
+        // instead of queueing every line in memory: the count stops growing.
+        let mut first = written();
+        let second = loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let second = written();
+            if second == first {
+                break second;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the server kept writing: {first} then {second} lines"
+            );
+            first = second;
+        };
         assert!(
             second < 20_000,
             "{second} lines were accepted from the server"
