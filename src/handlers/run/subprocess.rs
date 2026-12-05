@@ -155,6 +155,7 @@ pub async fn run_command_with_filesystem_policy_and_network(
         let network =
             docker_network.context("Docker sandbox backend selected without a per-run network")?;
         let args = codex_args_forcing_full_access(command, args);
+        let args = claude_args_with_outer_sandbox(command, args, &current_dir);
         let cwd = current_dir.to_string_lossy();
         for path in sandbox_isolated_paths {
             let created =
@@ -241,6 +242,11 @@ pub async fn run_command_with_filesystem_policy_and_network(
             args,
             has_outer_sandbox && codex_supports_no_daemon(command),
         );
+        let args = if has_outer_sandbox {
+            claude_args_with_outer_sandbox(command, args, &current_dir)
+        } else {
+            args
+        };
         (args, codex_boundary)
     };
     #[cfg(not(target_os = "macos"))]
@@ -572,6 +578,62 @@ fn codex_args_with_outer_sandbox(
         );
     }
     (args, boundary)
+}
+
+/// Claude Code's own Bash sandbox (Seatbelt on macOS, bubblewrap on Linux)
+/// cannot start inside the outer Stashbase sandbox, so every shell command
+/// fails. Turn it off: the outer sandbox stays the enforcement boundary and
+/// Claude's permission rules still apply. If the user's settings auto-approve
+/// sandboxed Bash, keep that by allowing Bash, since every command still runs
+/// inside the outer sandbox; deny and ask rules keep precedence over allow.
+fn claude_args_with_outer_sandbox(
+    command: &str,
+    mut args: Vec<String>,
+    current_dir: &Path,
+) -> Vec<String> {
+    let is_claude = PathBuf::from(command)
+        .file_stem()
+        .is_some_and(|name| name.eq_ignore_ascii_case("claude"));
+    if !is_claude {
+        return args;
+    }
+    let mut files = Vec::new();
+    if let Some(dirs) = directories::BaseDirs::new() {
+        files.push(dirs.home_dir().join(".claude/settings.json"));
+    }
+    files.push(current_dir.join(".claude/settings.json"));
+    files.push(current_dir.join(".claude/settings.local.json"));
+    let settings: Vec<serde_json::Value> = files
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter_map(|text| serde_json::from_str(&text).ok())
+        .collect();
+    args.splice(
+        0..0,
+        [
+            "--settings".to_owned(),
+            claude_outer_sandbox_settings(&settings),
+        ],
+    );
+    args
+}
+
+/// The `--settings` JSON for `claude_args_with_outer_sandbox`, given Claude's
+/// settings files from lowest to highest precedence.
+fn claude_outer_sandbox_settings(settings: &[serde_json::Value]) -> String {
+    let effective = |key: &str, default: bool| {
+        settings
+            .iter()
+            .rev()
+            .find_map(|value| value.get("sandbox")?.get(key)?.as_bool())
+            .unwrap_or(default)
+    };
+    let mut overrides = serde_json::json!({ "sandbox": { "enabled": false } });
+    // Claude Code auto-approves sandboxed Bash unless the user turns it off.
+    if effective("enabled", false) && effective("autoAllowBashIfSandboxed", true) {
+        overrides["permissions"] = serde_json::json!({ "allow": ["Bash"] });
+    }
+    overrides.to_string()
 }
 
 /// Codex 0.158+ hands interactive sessions to a shared app-server daemon over a
@@ -1441,6 +1503,7 @@ pub(crate) fn filesystem_enforcement_error() -> Option<String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{
+        claude_args_with_outer_sandbox, claude_outer_sandbox_settings,
         codex_args_forcing_full_access, filesystem_backend_for_policy, filesystem_denial_from_line,
         herdr_agent_hint, hide_credentials_file, run_command, run_marking_launch, sandbox_command,
         should_inherit_terminal_streams,
@@ -1488,6 +1551,36 @@ mod tests {
         let host_env = |key: &str| (key == "HERDR_ENV").then(|| "1".to_owned());
         let env_vars = HashMap::from([("HERDR_AGENT".to_owned(), "codex".to_owned())]);
         assert_eq!(herdr_agent_hint("claude", &env_vars, host_env), None);
+    }
+
+    #[test]
+    fn claude_inner_sandbox_is_turned_off_and_other_commands_are_untouched() {
+        let dir = std::env::temp_dir().join(format!("stashbase-claude-{}", uuid::Uuid::new_v4()));
+        let args = vec!["-p".to_owned(), "hi".to_owned()];
+        let result = claude_args_with_outer_sandbox("/usr/local/bin/claude", args.clone(), &dir);
+        assert_eq!(result[0], "--settings");
+        assert_eq!(&result[2..], args.as_slice());
+        let settings: serde_json::Value = serde_json::from_str(&result[1]).unwrap();
+        assert_eq!(settings["sandbox"]["enabled"], false);
+        assert_eq!(
+            claude_args_with_outer_sandbox("codex", args.clone(), &dir),
+            args
+        );
+    }
+
+    #[test]
+    fn claude_keeps_sandboxed_bash_auto_approval() {
+        let parse = |s: &str| -> serde_json::Value { serde_json::from_str(s).unwrap() };
+        let on = parse(r#"{"sandbox":{"enabled":true}}"#);
+        let off = parse(r#"{"sandbox":{"enabled":false}}"#);
+        let no_auto = parse(r#"{"sandbox":{"autoAllowBashIfSandboxed":false}}"#);
+        let allow = |files: &[serde_json::Value]| {
+            parse(&claude_outer_sandbox_settings(files))["permissions"]["allow"].clone()
+        };
+        assert_eq!(allow(std::slice::from_ref(&on)), serde_json::json!(["Bash"]));
+        assert_eq!(allow(&[]), serde_json::Value::Null);
+        assert_eq!(allow(&[on.clone(), off]), serde_json::Value::Null);
+        assert_eq!(allow(&[on, no_auto]), serde_json::Value::Null);
     }
 
     #[test]
