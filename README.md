@@ -1,7 +1,7 @@
 # Stashbase CLI
 
 <p align="center">
-  <img src="docs/assets/readme-hero.png" alt="Stashbase: access control for coding agents. An agent session sees only a credential placeholder; the audit log shows the token injected for api.github.com and blocked for other hosts." width="100%">
+  <img src="docs/assets/readme-hero.png" alt="Stashbase: the safe way to let coding agents run. An agent session sees only a credential placeholder; the audit log shows the token injected for api.github.com, blocked for other hosts, and a read of .env denied." width="100%">
 </p>
 
 <p align="center">
