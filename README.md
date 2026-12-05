@@ -75,6 +75,8 @@ For Codex, run `codex` and allow its hosts instead (for example `chatgpt.com` an
 
 When the agent hits something the profile doesn't allow, the run ends with a one-line notice. `stashbase agent allow` shows the blocked requests and adds the ones you choose to the profile.
 
+**Ready-made profiles.** Copy one from [stashbase/agent-profiles](https://github.com/stashbase/agent-profiles): protect `.env`, packages only, GitHub and Stripe read-only, Linear MCP read-only.
+
 **Team secrets, personal credentials, and remote sessions.** Connect a [Stashbase account](https://stashbase.dev) with `stashbase setup`, then point the profile at a shared project and environment instead of a local file. See [Basic Example](#basic-example) and [Remote Agent Sessions](#remote-agent-sessions).
 
 ## Contents
