@@ -1577,7 +1577,10 @@ mod tests {
         let allow = |files: &[serde_json::Value]| {
             parse(&claude_outer_sandbox_settings(files))["permissions"]["allow"].clone()
         };
-        assert_eq!(allow(std::slice::from_ref(&on)), serde_json::json!(["Bash"]));
+        assert_eq!(
+            allow(std::slice::from_ref(&on)),
+            serde_json::json!(["Bash"])
+        );
         assert_eq!(allow(&[]), serde_json::Value::Null);
         assert_eq!(allow(&[on.clone(), off]), serde_json::Value::Null);
         assert_eq!(allow(&[on, no_auto]), serde_json::Value::Null);
