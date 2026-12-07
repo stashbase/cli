@@ -13,7 +13,7 @@ use crate::{
             authorize_secret_request, configured_host_matches, read_request_body, RequestBody,
             SecretAuthorizationDecision, SecretHttpPolicy,
         },
-        agent::validate::ensure_profile_is_valid_for_run,
+        agent::validate::ensure_profile_is_valid,
     },
     models::agent::{AgentPolicyTestCase, AgentPolicyTestExpectation, AgentProfile},
     utils::output::get_formatted_json_string,
@@ -29,7 +29,7 @@ pub fn handle_agent_policy_test_command(
     json: bool,
 ) -> Result<bool> {
     let (profile, source) = load_profile(&command)?;
-    ensure_profile_is_valid_for_run(&profile)?;
+    ensure_profile_is_valid(&profile)?;
 
     let (tests, test_source) = test_cases_for_profile(&profile, command.test_file.as_deref())?;
     let results = tests

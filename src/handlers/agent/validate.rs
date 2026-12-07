@@ -111,6 +111,7 @@ pub async fn handle_agent_validate_command(
     checks.extend(validate_profile(&profile));
     checks.extend(validate_hook_capabilities(&profile));
     checks.extend(validate_config_env(&profile));
+    checks.extend(validate_local_files(&profile));
     checks.extend(inherited_env_exposure(&profile, std::env::vars()));
     checks.extend(validate_runtime_requirements(&profile));
     checks.push(validate_working_directory());
@@ -169,6 +170,7 @@ pub fn ensure_profile_is_valid_for_run(profile: &AgentProfile) -> Result<()> {
             .into_iter()
             .chain(validate_hook_capabilities(profile))
             .chain(validate_config_env(profile))
+            .chain(validate_local_files(profile))
             .chain(validate_runtime_requirements(profile)),
     )
 }
@@ -201,6 +203,48 @@ fn ensure_checks_pass(checks: impl Iterator<Item = Check>) -> Result<()> {
             .collect::<Vec<_>>()
             .join("\n")
     );
+}
+
+/// Files the profile points at on this machine. Only checked where the
+/// profile is about to run (`agent validate`, `agent run`), not by
+/// `agent policy test`, which never reads them.
+fn validate_local_files(profile: &AgentProfile) -> Vec<Check> {
+    let mut checks = Vec::new();
+    if let Some(file) = &profile.file {
+        let path = Path::new(file);
+        if !path.is_file() {
+            checks.push(fail(
+                "Local secret file",
+                format!("File not found: {}", path.display()),
+            ));
+        } else if fs::File::open(path).is_err() {
+            checks.push(fail(
+                "Local secret file",
+                format!("File is not readable: {}", path.display()),
+            ));
+        } else {
+            checks.push(ok(
+                "Local secret file",
+                format!("Readable: {}", path.display()),
+            ));
+        }
+    }
+
+    if let Some(dockerfile) = &profile.sandbox.dockerfile {
+        let path = Path::new(dockerfile);
+        if !path.is_file() {
+            checks.push(fail(
+                "Sandbox Dockerfile",
+                format!("File not found: {}", path.display()),
+            ));
+        } else {
+            checks.push(ok(
+                "Sandbox Dockerfile",
+                format!("Readable: {}", path.display()),
+            ));
+        }
+    }
+    checks
 }
 
 fn validate_runtime_requirements(profile: &AgentProfile) -> Vec<Check> {
@@ -416,26 +460,6 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
             ));
         }
     }
-    if let Some(file) = &profile.file {
-        let path = Path::new(file);
-        if !path.is_file() {
-            checks.push(fail(
-                "Local secret file",
-                format!("File not found: {}", path.display()),
-            ));
-        } else if fs::File::open(path).is_err() {
-            checks.push(fail(
-                "Local secret file",
-                format!("File is not readable: {}", path.display()),
-            ));
-        } else {
-            checks.push(ok(
-                "Local secret file",
-                format!("Readable: {}", path.display()),
-            ));
-        }
-    }
-
     if profile.sandbox.image.is_some() && profile.sandbox.dockerfile.is_some() {
         checks.push(fail(
             "Sandbox image",
@@ -460,20 +484,6 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
             checks.push(fail(
                 "Sandbox image",
                 "'sandbox.image' must not be empty or whitespace.".to_owned(),
-            ));
-        }
-    }
-    if let Some(dockerfile) = &profile.sandbox.dockerfile {
-        let path = Path::new(dockerfile);
-        if !path.is_file() {
-            checks.push(fail(
-                "Sandbox Dockerfile",
-                format!("File not found: {}", path.display()),
-            ));
-        } else {
-            checks.push(ok(
-                "Sandbox Dockerfile",
-                format!("Readable: {}", path.display()),
             ));
         }
     }
@@ -1737,9 +1747,10 @@ mod tests {
         };
         profile.sandbox.dockerfile = Some("./does-not-exist.Dockerfile".to_owned());
 
-        assert!(validate_profile(&profile)
+        assert!(validate_local_files(&profile)
             .iter()
             .any(|check| check.status == Status::Fail && check.name == "Sandbox Dockerfile"));
+        assert!(ensure_profile_is_valid(&profile).is_ok());
     }
 
     #[test]

@@ -1,9 +1,9 @@
 # HTTP body conditions ([[secrets.*.rules]] with body / allow_fields), testable
 # against httpbin.org, which echoes each request back. No real API key needed:
 #   cp docs/agent-profiles/examples/http-body-conditions.toml .stashbase/agents/
+#   stashbase agent policy test --profile http-body-conditions   # no key or .env needed
 #   echo 'MAIL_KEY=test-key-123' > .stashbase/http-body-conditions.env
 #   stashbase agent validate --profile http-body-conditions
-#   stashbase agent policy test --profile http-body-conditions
 #   stashbase agent run --profile http-body-conditions -- sh -c \
 #     'curl -s https://httpbin.org/anything/messages -H "Authorization: Bearer $MAIL_KEY" \
 #        -H "Content-Type: application/json" -d "{\"send\": false, \"to\": [\"support@acme.com\"]}"'

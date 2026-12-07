@@ -770,6 +770,49 @@ fn agent_policy_test_on_a_missing_profile_prints_the_error_and_exits_1() {
     );
 }
 
+/// Policy tests never read the secret file, so a profile whose file is missing
+/// on this machine still gets its fixtures evaluated; `agent validate` is the
+/// command that reports the missing file.
+#[test]
+fn agent_policy_test_does_not_need_the_profiles_secret_file() {
+    let project = Project::new();
+    project.write_profile(
+        "mail",
+        r#"file = ".stashbase/missing.env"
+egress_hosts = ["api.mail.example"]
+
+[secrets.MAIL_KEY]
+env = "MAIL_KEY"
+
+[[secrets.MAIL_KEY.rules]]
+effect = "allow"
+hosts = ["api.mail.example"]
+methods = ["GET"]
+paths = ["/v1/messages"]
+
+[[policy_tests]]
+secret = "MAIL_KEY"
+method = "GET"
+host = "api.mail.example"
+path = "/v1/messages"
+expect = "allow"
+"#,
+    );
+
+    let out = project.run(&["agent", "policy", "test", "--profile", "mail"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+
+    let out = project.run(&["agent", "validate", "--profile", "mail"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stdout).contains("File not found")
+            || text(&out.stderr).contains("File not found"),
+        "{}{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+}
+
 // ---- Ctrl-C ---------------------------------------------------------------
 
 /// A request that is aborted with Ctrl-C ends with "Request aborted", exit
