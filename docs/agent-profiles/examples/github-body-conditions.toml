@@ -1,8 +1,8 @@
 # HTTP body conditions against the real GitHub REST API. Use a throwaway repo:
 # replace OWNER/REPO below with it (e.g. gh repo create agent-sandbox --private).
 #   cp docs/agent-profiles/examples/github-body-conditions.toml .stashbase/agents/
+#   stashbase agent policy test --profile github-body-conditions   # no key or .env needed
 #   printf 'GH_TOKEN=%s\n' "$(gh auth token)" > .stashbase/github-body-conditions.env
-#   stashbase agent policy test --profile github-body-conditions
 #   stashbase agent run --profile github-body-conditions -- claude
 # Then ask the agent to use curl with "Authorization: Bearer $GH_TOKEN" (the gh
 # CLI sends "token ...", which this profile's placeholder does not match).
