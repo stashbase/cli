@@ -798,6 +798,11 @@ pub async fn handle_cli(args: Cli) -> Exit {
                     .await
                     .into_exit()
             }
+            EntityType::Sandboxes(sandbox_cmd) => {
+                crate::handlers::sandboxes::handle_sandbox_command(sandbox_cmd, api_key, raw_output, silent)
+                    .await
+                    .into_exit()
+            }
             EntityType::Vms(virtual_machine_cmd) => {
                 crate::handlers::virtual_machines::handle_virtual_machine_command(virtual_machine_cmd, api_key, raw_output, silent)
                     .await

@@ -9,6 +9,7 @@ pub mod pull;
 pub mod push;
 pub mod root;
 pub mod run;
+pub mod sandboxes;
 pub mod scans;
 pub mod secrets;
 pub mod setup;
