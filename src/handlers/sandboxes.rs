@@ -448,6 +448,39 @@ async fn connect(
         ])
         .collect::<Vec<_>>()
         .join(" ");
+    let destination = format!("{}@{}", issued.guest.user, issued.guest.ip);
+    // A sandbox counts as running once it boots; its SSH answers a moment later (a new one about
+    // two seconds). Try a quiet connection until it answers, for up to about 20 seconds.
+    {
+        let spinner = (!quiet && std::io::stderr().is_terminal()).then(|| {
+            new_spinner(
+                "Waiting for the sandbox to accept connections...",
+                Streams::Stderr,
+            )
+        });
+        let mut answered = false;
+        for _ in 0..40 {
+            let probe = Command::new("ssh")
+                .args(common(&guest_cert)?)
+                .args(["-o", &format!("ProxyCommand={proxy}")])
+                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"])
+                .arg(&destination)
+                .arg("true")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if matches!(probe, Ok(status) if status.success()) {
+                answered = true;
+                break;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+        drop(spinner);
+        if !answered {
+            bail!("The sandbox did not accept connections in time; try connecting again.");
+        }
+    }
     let mut ssh = Command::new("ssh");
     ssh.args(common(&guest_cert)?)
         .args(["-o", &format!("ProxyCommand={proxy}")])
@@ -456,7 +489,7 @@ async fn connect(
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             ssh.arg("-t");
         }
-        ssh.arg(format!("{}@{}", issued.guest.user, issued.guest.ip));
+        ssh.arg(&destination);
         ssh.arg(match args.command.as_slice() {
             [line] => line.clone(),
             many => many
@@ -473,7 +506,7 @@ async fn connect(
             "exec tmux new-session -A -s main"
         };
         ssh.arg("-t")
-            .arg(format!("{}@{}", issued.guest.user, issued.guest.ip))
+            .arg(&destination)
             .arg(format!(
                 "sh -c 'infocmp \"$TERM\" >/dev/null 2>&1 || TERM=xterm-256color; export TERM; {shell}'"
             ));
