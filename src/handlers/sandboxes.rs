@@ -384,7 +384,7 @@ async fn connect(
             Err(error) => return Err(error),
         }
     }
-    let issued = issued.context("The sandbox did not accept connections in time; try again.")?;
+    let issued = issued.context("Could not connect to the sandbox in time; try again.")?;
 
     // Certificates and known hosts for this connection only; removed when it ends.
     let session = dir.join(format!("session-{}", uuid::Uuid::new_v4()));
@@ -454,7 +454,7 @@ async fn connect(
     {
         let spinner = (!quiet && std::io::stderr().is_terminal()).then(|| {
             new_spinner(
-                "Waiting for the sandbox to accept connections...",
+                "Connecting...",
                 Streams::Stderr,
             )
         });
@@ -478,7 +478,7 @@ async fn connect(
         }
         drop(spinner);
         if !answered {
-            bail!("The sandbox did not accept connections in time; try connecting again.");
+            bail!("Could not connect to the sandbox in time; try again.");
         }
     }
     let mut ssh = Command::new("ssh");
