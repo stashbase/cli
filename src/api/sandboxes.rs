@@ -152,9 +152,12 @@ pub async fn create(
     name: Option<&str>,
     repo: Option<&str>,
     agent: Option<&str>,
+    (vcpus, memory_mib): (u32, u32),
 ) -> Result<Sandbox> {
     // Only the fields given: the server takes a missing field as "none", not null.
     let mut body = serde_json::Map::new();
+    body.insert("vcpus".into(), vcpus.into());
+    body.insert("memory_mib".into(), memory_mib.into());
     for (field, value) in [("name", name), ("repo_url", repo), ("agent", agent)] {
         if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
             body.insert(field.into(), value.into());

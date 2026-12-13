@@ -102,6 +102,7 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
                     args.name.as_deref(),
                     repo.as_deref(),
                     args.agent.as_deref(),
+                    if args.size == "4gb" { (2, 4096) } else { (1, 2048) },
                 ),
             )
             .await?;

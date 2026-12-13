@@ -36,7 +36,7 @@ pub struct SandboxSshConfig {}
 
 #[derive(Debug, Args)]
 #[command(
-    override_usage = "sandboxes create [--name <NAME>] [--repo <URL>] [--agent <AGENT>] [--no-connect]"
+    override_usage = "sandboxes create [--name <NAME>] [--repo <URL>] [--agent <AGENT>] [--size <SIZE>] [--no-connect]"
 )]
 pub struct SandboxCreate {
     /// A name, unique among your sandboxes: lowercase letters, digits and hyphens (up to 40)
@@ -50,6 +50,11 @@ pub struct SandboxCreate {
     /// The agent to open in the sandbox's terminal
     #[arg(long, value_parser = ["claude", "codex", "gemini", "opencode"])]
     pub agent: Option<String>,
+
+    /// 2gb: 1 vCPU with 2 GB of memory. 4gb: 2 vCPUs with 4 GB, for builds and editors; uses
+    /// hours 2x faster
+    #[arg(long, value_parser = ["2gb", "4gb"], default_value = "2gb")]
+    pub size: String,
 
     /// Only create it: do not wait and connect. Connecting is the default in a terminal; scripts,
     /// --json and --silent never connect.
