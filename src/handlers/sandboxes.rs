@@ -197,6 +197,17 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
                 format!("Sandbox {} is resuming.", label(&sandbox)),
             )?;
         }
+        SandboxSubcommand::SshConfig(_) => {
+            let file = ssh_config()?;
+            if !silent {
+                println!(
+                    "Added {} to your SSH config (~/.ssh/config).\nConnect with {}, or use the same name in scp, rsync or VS Code Remote-SSH. A paused sandbox resumes when you connect.",
+                    file.display(),
+                    command("ssh stashbase-<name or ID>".into())
+                );
+            }
+        }
+        SandboxSubcommand::SshPrepare(target) => ssh_prepare(api_key, &target.sandbox).await?,
         SandboxSubcommand::Delete(args) => {
             let sandbox = find(api_key, &args.sandbox, quiet).await?;
             if !args.yes {
@@ -536,4 +547,169 @@ impl Drop for SessionDir {
 }
 fn scopeguard(path: &Path) -> SessionDir {
     SessionDir(path.to_path_buf())
+}
+
+/// The sandboxes folder in this computer's data directory (keys, sessions, SSH config).
+fn sandboxes_dir() -> Result<std::path::PathBuf> {
+    let dirs = ProjectDirs::from("", "", "stashbase").context("Could not find data directory.")?;
+    Ok(dirs.data_local_dir().join("sandboxes"))
+}
+
+/// Writes an SSH config for `stashbase-*` hosts and includes it from ~/.ssh/config (once). ssh runs
+/// `sandboxes ssh-prepare` first, which resumes the sandbox and writes fresh certificates where
+/// this config expects them; the host's forwarding-only user carries the connection, as in
+/// `connect`.
+fn ssh_config() -> Result<std::path::PathBuf> {
+    let dir = sandboxes_dir()?;
+    load_or_create_key(&dir)?;
+    let exe = std::env::current_exe().context("Could not find the stashbase executable.")?;
+    let exe = exe.display().to_string();
+    if exe.contains('\'') || exe.contains('"') {
+        bail!("The stashbase executable's path cannot be used in an SSH config: {exe}");
+    }
+    let key = dir.join("id_ed25519");
+    let hosts = dir.join("ssh");
+    let file = dir.join("ssh_config");
+    let config = format!(
+        r#"# Written by `stashbase sandboxes ssh-config`; run it again to rewrite this file.
+Match host stashbase-* exec "'{exe}' sandboxes ssh-prepare %n"
+  User agent
+  IdentityFile {key}
+  CertificateFile "{hosts}/%n/guest-cert.pub"
+  IdentitiesOnly yes
+  UserKnownHostsFile "{hosts}/%n/known_hosts"
+  GlobalKnownHostsFile /dev/null
+  StrictHostKeyChecking yes
+  ProxyCommand sh "{hosts}/%n/proxy"
+  ServerAliveInterval 15
+"#,
+        key = quoted(&key)?,
+        hosts = quoted(&hosts)?.trim_matches('"'),
+    );
+    fs::create_dir_all(&hosts)?;
+    fs::write(&file, config)?;
+
+    let home = directories::BaseDirs::new()
+        .context("Could not find your home directory.")?
+        .home_dir()
+        .to_path_buf();
+    let ssh_dir = home.join(".ssh");
+    fs::create_dir_all(&ssh_dir)?;
+    let user_config = ssh_dir.join("config");
+    let existing = fs::read_to_string(&user_config).unwrap_or_default();
+    let include = format!("Include {}", quoted(&file)?);
+    if !existing.lines().any(|line| line.trim() == include) {
+        // At the top: an Include after a Host block would only apply inside that block.
+        fs::write(
+            &user_config,
+            format!("# Stashbase sandboxes\n{include}\n\n{existing}"),
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&user_config, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(file)
+}
+
+/// Run by ssh before it connects to `stashbase-<name or ID>`: resumes the sandbox if needed and writes
+/// its certificates, known hosts and proxy command. Quiet unless something fails (ssh shows
+/// stderr), and quick when they were written a moment ago (ssh may read its config twice).
+async fn ssh_prepare(api_key: &str, alias: &str) -> Result<()> {
+    let target = alias
+        .strip_prefix("stashbase-")
+        .context("Use a host name like stashbase-<name or ID>.")?;
+    if target.is_empty() || !target.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        bail!("{alias} is not a sandbox name or ID.");
+    }
+    let dir = sandboxes_dir()?;
+    let public_key = load_or_create_key(&dir)?;
+    let out = dir.join("ssh").join(alias);
+    let guest_cert = out.join("guest-cert.pub");
+    if fs::metadata(&guest_cert)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(20))
+    {
+        return Ok(());
+    }
+    let sandbox = find(api_key, target, true).await?;
+    let sandbox = if sandbox.state == "running" {
+        sandbox
+    } else {
+        eprintln!("Resuming sandbox {}...", reference(&sandbox));
+        wait_until_running(api_key, &sandbox.id).await?
+    };
+    let mut issued = None;
+    for _ in 0..20 {
+        match sandboxes::certificate(api_key, &sandbox.id, &public_key).await {
+            Ok(cert) => {
+                issued = Some(cert);
+                break;
+            }
+            Err(error) if matches!(error.downcast_ref::<Refused>(), Some(r) if r.code == "conflict.terminal_unavailable") => {
+                sleep(Duration::from_millis(500)).await
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let issued = issued.context("Could not connect to the sandbox in time; try again.")?;
+    let (jump_host, jump_port) = issued
+        .jump
+        .address
+        .rsplit_once(':')
+        .context("The server sent an invalid host address.")?;
+    fs::create_dir_all(&out)?;
+    let key = dir.join("id_ed25519");
+    let jump_cert = out.join("jump-cert.pub");
+    let known_hosts = out.join("known_hosts");
+    fs::write(&jump_cert, format!("{}\n", issued.jump.certificate.trim()))?;
+    fs::write(
+        &known_hosts,
+        format!(
+            "{} {}\n{} {}\n",
+            known_host(jump_host, jump_port),
+            issued.jump.host_key.trim(),
+            alias,
+            issued.guest.host_key.trim()
+        ),
+    )?;
+    fs::write(
+        out.join("proxy"),
+        format!(
+            // Single quotes keep the double quotes for ssh, which needs them around paths with spaces.
+            "exec ssh -F /dev/null -i {key} -o 'CertificateFile={jump_cert}' -o IdentitiesOnly=yes -o 'UserKnownHostsFile={known_hosts}' -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -p {jump_port} -W {ip}:22 {user}@{jump_host}\n",
+            key = quoted(&key)?,
+            jump_cert = quoted(&jump_cert)?,
+            known_hosts = quoted(&known_hosts)?,
+            ip = issued.guest.ip,
+            user = issued.jump.user,
+        ),
+    )?;
+    // Written last: its age is what tells a second run that everything is fresh.
+    fs::write(&guest_cert, format!("{}\n", issued.guest.certificate.trim()))?;
+    // A sandbox that just started takes a moment before its SSH answers.
+    for _ in 0..40 {
+        let probe = Command::new("ssh")
+            .args(["-F", "/dev/null", "-i"])
+            .arg(&key)
+            .args(["-o", &format!("CertificateFile={}", quoted(&guest_cert)?)])
+            .args(["-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"])
+            .args(["-o", &format!("UserKnownHostsFile={}", quoted(&known_hosts)?)])
+            .args(["-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null"])
+            .args(["-o", &format!("ProxyCommand=sh {}", quoted(&out.join("proxy"))?)])
+            .arg(format!("{}@{}", issued.guest.user, alias))
+            .arg("true")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if matches!(probe, Ok(status) if status.success()) {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    bail!("Could not connect to the sandbox in time; try again.")
 }

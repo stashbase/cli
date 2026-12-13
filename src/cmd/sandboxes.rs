@@ -21,7 +21,16 @@ pub enum SandboxSubcommand {
     Resume(SandboxTarget),
     /// Delete a sandbox and its files for good
     Delete(SandboxDelete),
+    /// Set up `ssh stashbase-<name>` for ssh, scp, rsync and editors like VS Code (Remote-SSH)
+    SshConfig(SandboxSshConfig),
+    /// Used by ssh itself (from `ssh-config`): resume the sandbox and refresh its certificates
+    #[command(hide = true)]
+    SshPrepare(SandboxTarget),
 }
+
+#[derive(Debug, Args)]
+#[command(override_usage = "sandboxes ssh-config")]
+pub struct SandboxSshConfig {}
 
 #[derive(Debug, Args)]
 #[command(
