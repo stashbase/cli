@@ -198,10 +198,10 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
             )?;
         }
         SandboxSubcommand::SshConfig(_) => {
-            let file = ssh_config()?;
+            let file = ssh_config(api_key, quiet).await?;
             if !silent {
                 println!(
-                    "Added {} to your SSH config (~/.ssh/config).\nConnect with {}, or use the same name in scp, rsync or VS Code Remote-SSH. A paused sandbox resumes when you connect.",
+                    "Added {} to your SSH config (~/.ssh/config).\nConnect with {}, or use the same name in scp, rsync or VS Code Remote-SSH. A paused sandbox resumes when you connect. Run this again to list new sandboxes in editors.",
                     file.display(),
                     command("ssh stashbase-<name or ID>".into())
                 );
@@ -559,7 +559,7 @@ fn sandboxes_dir() -> Result<std::path::PathBuf> {
 /// `sandboxes ssh-prepare` first, which resumes the sandbox and writes fresh certificates where
 /// this config expects them; the host's forwarding-only user carries the connection, as in
 /// `connect`.
-fn ssh_config() -> Result<std::path::PathBuf> {
+async fn ssh_config(api_key: &str, quiet: bool) -> Result<std::path::PathBuf> {
     let dir = sandboxes_dir()?;
     load_or_create_key(&dir)?;
     let exe = std::env::current_exe().context("Could not find the stashbase executable.")?;
@@ -570,6 +570,14 @@ fn ssh_config() -> Result<std::path::PathBuf> {
     let key = dir.join("id_ed25519");
     let hosts = dir.join("ssh");
     let file = dir.join("ssh_config");
+    // Editors such as VS Code list only hosts named in the config, not the wildcard below; any
+    // stashbase-<name or ID> works either way.
+    let listed: String = spin(quiet, sandboxes::list(api_key))
+        .await?
+        .iter()
+        .filter(|s| !matches!(s.state.as_str(), "deleting" | "deleted" | "error"))
+        .map(|s| format!("Host stashbase-{}\n", s.name.as_deref().unwrap_or(&s.id)))
+        .collect();
     let config = format!(
         r#"# Written by `stashbase sandboxes ssh-config`; run it again to rewrite this file.
 Match host stashbase-* exec "'{exe}' sandboxes ssh-prepare %n"
@@ -582,7 +590,10 @@ Match host stashbase-* exec "'{exe}' sandboxes ssh-prepare %n"
   StrictHostKeyChecking yes
   ProxyCommand sh "{hosts}/%n/proxy"
   ServerAliveInterval 15
-"#,
+
+# Your sandboxes when this file was written, for editors' host lists. Run `stashbase sandboxes
+# ssh-config` again to refresh it.
+{listed}"#,
         key = quoted(&key)?,
         hosts = quoted(&hosts)?.trim_matches('"'),
     );
