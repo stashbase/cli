@@ -13,7 +13,7 @@ use crate::{
     cmd::sandboxes::{SandboxCommand, SandboxConnect, SandboxSubcommand},
     handlers::run::entry::shell_quote,
     utils::{
-        interaction::confirm_text,
+        interaction::{confirm_opt, confirm_text},
         output::{get_formatted_json_string, ColorizeIfColoredOutput},
         spinner::{new_spinner, request_spinner, Streams},
         tables::build::build_table,
@@ -195,6 +195,33 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
             done(
                 &changed,
                 format!("Sandbox {} is resuming.", label(&sandbox)),
+            )?;
+        }
+        SandboxSubcommand::Restart(args) => {
+            let sandbox = find(api_key, &args.sandbox, quiet).await?;
+            if !args.yes {
+                if !std::io::stdin().is_terminal() {
+                    bail!("Pass --yes to restart without asking.");
+                }
+                eprintln!(
+                    "Restarting sandbox {} stops everything running in it, including the agent and its terminal sessions. Files are kept.",
+                    label(&sandbox)
+                );
+                if confirm_opt("Restart it?") != Some(true) {
+                    bail!("Not restarted.");
+                }
+            }
+            let changed = spin(quiet, sandboxes::change(api_key, &sandbox.id, "restart")).await?;
+            done(
+                &changed,
+                format!(
+                    "Sandbox {} is restarting; it is ready in a few seconds. Connect with {}.",
+                    label(&sandbox),
+                    command(format!(
+                        "stashbase sandboxes connect {}",
+                        reference(&sandbox)
+                    ))
+                ),
             )?;
         }
         SandboxSubcommand::SshConfig(_) => {

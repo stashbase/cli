@@ -19,6 +19,8 @@ pub enum SandboxSubcommand {
     Pause(SandboxTarget),
     /// Resume a paused sandbox without connecting to it
     Resume(SandboxTarget),
+    /// Restart a sandbox that is stuck: it boots again with its files kept; running programs stop
+    Restart(SandboxRestart),
     /// Delete a sandbox and its files for good
     Delete(SandboxDelete),
     /// Set up `ssh stashbase-<name>` for ssh, scp, rsync and editors like VS Code (Remote-SSH)
@@ -80,6 +82,18 @@ pub struct SandboxConnect {
     /// Command to run in the sandbox instead of an interactive shell
     #[arg(last = true, value_name = "COMMAND")]
     pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+#[command(override_usage = "sandboxes restart <SANDBOX> [--yes]")]
+pub struct SandboxRestart {
+    /// Sandbox ID (sbx_…) or name
+    #[arg(value_name = "SANDBOX")]
+    pub sandbox: String,
+
+    /// Restart without asking for confirmation (required in scripts)
+    #[arg(long = "yes", short = 'y')]
+    pub yes: bool,
 }
 
 #[derive(Debug, Args)]
