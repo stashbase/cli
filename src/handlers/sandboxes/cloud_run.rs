@@ -356,12 +356,25 @@ fn upload_repo(
         "mkdir -p -- \"$HOME/work\" && mkdir -- {repo} && tar -xzf - -C {repo}",
         repo = shell_quote(remote_repo),
     );
-    duct::cmd("tar", ["-czf", "-", "--no-recursion", "--null", "-T", "-"])
-        .dir(root)
-        .stdin_bytes(list)
-        .pipe(ssh(&script))
-        .run()
-        .context("Could not copy the Git checkout over SSH.")?;
+    // macOS tar can add both xattr headers and AppleDouble files to the archive.
+    duct::cmd(
+        "tar",
+        [
+            "-czf",
+            "-",
+            "--no-recursion",
+            "--no-xattrs",
+            "--null",
+            "-T",
+            "-",
+        ],
+    )
+    .env("COPYFILE_DISABLE", "1")
+    .dir(root)
+    .stdin_bytes(list)
+    .pipe(ssh(&script))
+    .run()
+    .context("Could not copy the Git checkout over SSH.")?;
     Ok(())
 }
 
