@@ -86,11 +86,15 @@ fn message(code: &str, status: u16) -> &'static str {
         "sandbox_not_found" => "No such sandbox among yours in this workspace.",
         "sandbox_limit_reached" => "The workspace has reached its sandbox limit. Delete one first.",
         "sandbox_name_taken" => "You already have a sandbox with this name.",
+        "sandbox_trial_card_required" => {
+            "Start the free trial in the dashboard first (Agents > Sandboxes): it needs a card check, no charge."
+        }
+        "sandbox_hours_exhausted" => "This period's sandbox hours are used up.",
         "sandbox_not_running" => "The sandbox is not running.",
         "sandbox_not_paused" => "The sandbox is not paused.",
         "conflict.terminal_unavailable" => "The sandbox is starting or changing state; try again shortly.",
         "key_not_allowed" => {
-            "This API key may not use sandboxes. Turn on virtual machine access for it in the dashboard."
+            "This API key may not use sandboxes. Create one with the Manage sandboxes permission in the dashboard."
         }
         "two_factor_required" => {
             "Connecting needs two-factor authentication on your account. Turn it on in the dashboard."
