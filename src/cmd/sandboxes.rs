@@ -1,4 +1,22 @@
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub enum SandboxSize {
+    #[default]
+    #[value(name = "2gb")]
+    TwoGb,
+    #[value(name = "4gb")]
+    FourGb,
+}
+
+impl SandboxSize {
+    pub fn resources(self) -> (u32, u32) {
+        match self {
+            Self::TwoGb => (1, 2048),
+            Self::FourGb => (2, 4096),
+        }
+    }
+}
 
 #[derive(Debug, Args)]
 #[command(override_usage = "sandboxes <COMMAND> [OPTIONS]")]
@@ -9,25 +27,25 @@ pub struct SandboxCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum SandboxSubcommand {
-    /// Create a sandbox: an isolated computer for an agent, ready in a few seconds
+    /// Create a cloud sandbox: an isolated computer for an agent, ready in a few seconds
     Create(SandboxCreate),
-    /// List your sandboxes
+    /// List your cloud sandboxes
     List(SandboxList),
-    /// Open a terminal in a sandbox, resuming it if it is paused
+    /// Open a terminal in a cloud sandbox, resuming it if it is paused
     Connect(SandboxConnect),
-    /// Pause a sandbox; its memory and files are kept and `connect` resumes it
+    /// Pause a cloud sandbox; its memory and files are kept and `connect` resumes it
     Pause(SandboxTarget),
-    /// Resume a paused sandbox without connecting to it
+    /// Resume a paused cloud sandbox without connecting to it
     Resume(SandboxTarget),
-    /// Restart a sandbox that is stuck: it boots again with its files kept; running programs stop
+    /// Restart a cloud sandbox that is stuck: it boots again with its files kept; running programs stop
     Restart(SandboxRestart),
-    /// Rename a sandbox; its ID stays the same
+    /// Rename a cloud sandbox; its ID stays the same
     Rename(SandboxRename),
-    /// Delete a sandbox and its files for good
+    /// Delete a cloud sandbox and its files for good
     Delete(SandboxDelete),
     /// Set up `ssh stashbase-<name>` for ssh, scp, rsync and editors like VS Code (Remote-SSH)
     SshConfig(SandboxSshConfig),
-    /// Used by ssh itself (from `ssh-config`): resume the sandbox and refresh its certificates
+    /// Used by ssh itself (from `ssh-config`): resume the cloud sandbox and refresh its certificates
     #[command(hide = true)]
     SshPrepare(SandboxTarget),
 }
@@ -41,7 +59,7 @@ pub struct SandboxSshConfig {}
     override_usage = "sandboxes create [--name <NAME>] [--repo <URL>] [--agent <AGENT>] [--size <SIZE>] [--no-connect]"
 )]
 pub struct SandboxCreate {
-    /// A name, unique among your sandboxes: lowercase letters, digits and hyphens (up to 40)
+    /// A name, unique among your cloud sandboxes: lowercase letters, digits and hyphens (up to 40)
     #[arg(long)]
     pub name: Option<String>,
 
@@ -49,14 +67,14 @@ pub struct SandboxCreate {
     #[arg(long, value_name = "URL")]
     pub repo: Option<String>,
 
-    /// The agent to open in the sandbox's terminal
+    /// The agent to open in the cloud sandbox's terminal
     #[arg(long, value_parser = ["claude", "codex", "gemini", "opencode"])]
     pub agent: Option<String>,
 
     /// 2gb: 1 vCPU with 2 GB of memory. 4gb: 2 vCPUs with 4 GB, for builds and editors; uses
     /// hours 2x faster
-    #[arg(long, value_parser = ["2gb", "4gb"], default_value = "2gb")]
-    pub size: String,
+    #[arg(long, value_enum, default_value = "2gb")]
+    pub size: SandboxSize,
 
     /// Only create it: do not wait and connect. Connecting is the default in a terminal; scripts,
     /// --json and --silent never connect.
@@ -70,7 +88,7 @@ pub struct SandboxList {}
 
 #[derive(Debug, Args)]
 pub struct SandboxTarget {
-    /// Sandbox ID (sbx_…) or name
+    /// Cloud sandbox ID (sbx_…) or name
     #[arg(value_name = "SANDBOX")]
     pub sandbox: String,
 }
@@ -78,15 +96,15 @@ pub struct SandboxTarget {
 #[derive(Debug, Args)]
 #[command(override_usage = "sandboxes connect [SANDBOX] [--no-tmux] [-- <COMMAND>...]")]
 pub struct SandboxConnect {
-    /// Sandbox ID (sbx_…) or name; may be omitted when you have only one
+    /// Cloud sandbox ID (sbx_…) or name; may be omitted when you have only one
     #[arg(value_name = "SANDBOX")]
     pub sandbox: Option<String>,
 
-    /// Open a plain login shell instead of the sandbox's shared tmux session (where the agent runs)
+    /// Open a plain login shell instead of the cloud sandbox's shared tmux session (where the agent runs)
     #[arg(long)]
     pub no_tmux: bool,
 
-    /// Command to run in the sandbox instead of an interactive shell
+    /// Command to run in the cloud sandbox instead of an interactive shell
     #[arg(last = true, value_name = "COMMAND")]
     pub command: Vec<String>,
 }
@@ -94,7 +112,7 @@ pub struct SandboxConnect {
 #[derive(Debug, Args)]
 #[command(override_usage = "sandboxes restart <SANDBOX> [--yes]")]
 pub struct SandboxRestart {
-    /// Sandbox ID (sbx_…) or name
+    /// Cloud sandbox ID (sbx_…) or name
     #[arg(value_name = "SANDBOX")]
     pub sandbox: String,
 
@@ -106,11 +124,11 @@ pub struct SandboxRestart {
 #[derive(Debug, Args)]
 #[command(override_usage = "sandboxes rename <SANDBOX> <NAME>")]
 pub struct SandboxRename {
-    /// Sandbox ID (sbx_…) or current name
+    /// Cloud sandbox ID (sbx_…) or current name
     #[arg(value_name = "SANDBOX")]
     pub sandbox: String,
 
-    /// The new name: lowercase letters, digits and hyphens, unique among your sandboxes; "" removes it
+    /// The new name: lowercase letters, digits and hyphens, unique among your cloud sandboxes; "" removes it
     #[arg(value_name = "NAME")]
     pub name: String,
 }
@@ -118,7 +136,7 @@ pub struct SandboxRename {
 #[derive(Debug, Args)]
 #[command(override_usage = "sandboxes delete <SANDBOX> [--yes]")]
 pub struct SandboxDelete {
-    /// Sandbox ID (sbx_…) or name
+    /// Cloud sandbox ID (sbx_…) or name
     #[arg(value_name = "SANDBOX")]
     pub sandbox: String,
 

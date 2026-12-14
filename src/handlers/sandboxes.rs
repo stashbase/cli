@@ -1,6 +1,9 @@
 //! `stashbase sandboxes create|list|connect|pause|resume|delete`: sandboxes reached through the
 //! user's own `ssh`, via their host's forwarding-only user, with short-lived certificates.
 
+mod cloud_run;
+pub(crate) use cloud_run::handle_cloud_agent_run;
+
 use std::{fs, io::IsTerminal, path::Path, process::Command, time::Duration};
 
 use anyhow::{bail, Context, Result};
@@ -102,18 +105,14 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
                     args.name.as_deref(),
                     repo.as_deref(),
                     args.agent.as_deref(),
-                    if args.size == "4gb" {
-                        (2, 4096)
-                    } else {
-                        (1, 2048)
-                    },
+                    args.size.resources(),
                 ),
             )
             .await?;
             let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             if !args.no_connect && !quiet && interactive {
                 if !quiet {
-                    println!("Sandbox {} created.", label(&created));
+                    println!("Cloud sandbox {} created.", label(&created));
                 }
                 let ready = wait_with_spinner(api_key, &created, "Starting", quiet).await?;
                 let options = SandboxConnect {
@@ -126,7 +125,7 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
                 done(
                     &created,
                     format!(
-                        "Sandbox {} is starting; it is ready in a few seconds.\nConnect with {}.",
+                        "Cloud sandbox {} is starting; it is ready in a few seconds.\nConnect with {}.",
                         label(&created),
                         command(format!(
                             "stashbase sandboxes connect {}",
@@ -142,7 +141,7 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
                 println!("{}", get_formatted_json_string(&list, true)?);
             } else if list.is_empty() {
                 println!(
-                    "No sandboxes yet. Create one with {}.",
+                    "No cloud sandboxes yet. Create one with {}.",
                     command("stashbase sandboxes create".into())
                 );
             } else {
@@ -185,7 +184,7 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
             done(
                 &changed,
                 format!(
-                    "Sandbox {} is pausing; its memory and files are kept. {} resumes it.",
+                    "Cloud sandbox {} is pausing; its memory and files are kept. {} resumes it.",
                     label(&sandbox),
                     command(format!(
                         "stashbase sandboxes connect {}",
@@ -199,7 +198,7 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
             let changed = spin(quiet, sandboxes::change(api_key, &sandbox.id, "resume")).await?;
             done(
                 &changed,
-                format!("Sandbox {} is resuming.", label(&sandbox)),
+                format!("Cloud sandbox {} is resuming.", label(&sandbox)),
             )?;
         }
         SandboxSubcommand::Restart(args) => {
@@ -209,7 +208,7 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
                     bail!("Pass --yes to restart without asking.");
                 }
                 eprintln!(
-                    "Restarting sandbox {} stops everything running in it, including the agent and its terminal sessions. Files are kept.",
+                    "Restarting cloud sandbox {} stops everything running in it, including the agent and its terminal sessions. Files are kept.",
                     label(&sandbox)
                 );
                 if confirm_opt("Restart it?") != Some(true) {
@@ -220,7 +219,7 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
             done(
                 &changed,
                 format!(
-                    "Sandbox {} is restarting; it is ready in a few seconds. Connect with {}.",
+                    "Cloud sandbox {} is restarting; it is ready in a few seconds. Connect with {}.",
                     label(&sandbox),
                     command(format!(
                         "stashbase sandboxes connect {}",
@@ -236,11 +235,11 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
             done(
                 &renamed,
                 if name.is_empty() {
-                    format!("Sandbox {} has no name now.", sandbox.id)
+                    format!("Cloud sandbox {} has no name now.", sandbox.id)
                 } else {
                     // ssh-config lists sandboxes by name, so editors need the new one.
                     format!(
-                        "Sandbox {} is now {}. If you use {}, run it again so editors show the new name.",
+                        "Cloud sandbox {} is now {}. If you use {}, run it again so editors show the new name.",
                         sandbox.id,
                         name,
                         command("stashbase sandboxes ssh-config".into())
@@ -252,7 +251,7 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
             let file = ssh_config(api_key, quiet).await?;
             if !silent {
                 println!(
-                    "Added {} to your SSH config (~/.ssh/config).\nConnect with {}, or use the same name in scp, rsync or VS Code Remote-SSH. A paused sandbox resumes when you connect. Run this again to list new sandboxes in editors.",
+                    "Added {} to your SSH config (~/.ssh/config).\nConnect with {}, or use the same name in scp, rsync or VS Code Remote-SSH. A paused cloud sandbox resumes when you connect. Run this again to list new cloud sandboxes in editors.",
                     file.display(),
                     command("ssh stashbase-<name or ID>".into())
                 );
@@ -266,7 +265,7 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
                     bail!("Pass --yes to delete without asking.");
                 }
                 eprintln!(
-                    "Deleting sandbox {} removes all its files for good.",
+                    "Deleting cloud sandbox {} removes all its files for good.",
                     label(&sandbox)
                 );
                 // Asks until the ID is typed; Ctrl+C cancels.
@@ -276,7 +275,7 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
             done(
                 &deleted,
                 format!(
-                    "Sandbox {} is being deleted with its files.",
+                    "Cloud sandbox {} is being deleted with its files.",
                     label(&sandbox)
                 ),
             )?;
@@ -301,19 +300,19 @@ async fn find(api_key: &str, target: &str, quiet: bool) -> Result<Sandbox> {
         .await?
         .into_iter()
         .find(|s| s.id == target || s.name.as_deref() == Some(target))
-        .with_context(|| format!("No sandbox {target} among yours in this workspace."))
+        .with_context(|| format!("No cloud sandbox {target} among yours in this workspace."))
 }
 
 async fn only_one(api_key: &str, quiet: bool) -> Result<Sandbox> {
     let mut list = spin(quiet, sandboxes::list(api_key)).await?;
     match list.len() {
         0 => bail!(
-            "No sandboxes yet. Create one with {}.",
+            "No cloud sandboxes yet. Create one with {}.",
             command("stashbase sandboxes create".into())
         ),
         1 => Ok(list.remove(0)),
         _ => bail!(
-            "You have several sandboxes: name one, e.g. {} (see {}).",
+            "You have several cloud sandboxes: name one, e.g. {} (see {}).",
             command("stashbase sandboxes connect <ID or name>".into()),
             command("stashbase sandboxes list".into())
         ),
@@ -328,7 +327,7 @@ async fn wait_with_spinner(
 ) -> Result<Sandbox> {
     let spinner = (!quiet && std::io::stderr().is_terminal()).then(|| {
         new_spinner(
-            format!("{verb} sandbox {}...", reference(sandbox)),
+            format!("{verb} cloud sandbox {}...", reference(sandbox)),
             Streams::Stderr,
         )
     });
@@ -354,14 +353,14 @@ async fn wait_until_running(api_key: &str, id: &str) -> Result<Sandbox> {
             }
             "creating" | "resuming" | "paused" | "pausing" => {}
             "error" => bail!(
-                "The sandbox failed to start{}. Delete it and create a new one.",
+                "The cloud sandbox failed to start{}. Delete it and create a new one.",
                 sandbox.error.map(|e| format!(" ({e})")).unwrap_or_default()
             ),
-            other => bail!("The sandbox is {other}."),
+            other => bail!("The cloud sandbox is {other}."),
         }
         sleep(Duration::from_millis(500)).await;
     }
-    bail!("The sandbox did not start within a minute; try again.")
+    bail!("The cloud sandbox did not start within a minute; try again.")
 }
 
 /// This computer's key for sandboxes, made with the user's own `ssh-keygen` on first use.
@@ -397,7 +396,7 @@ fn load_or_create_key(dir: &Path) -> Result<String> {
     let mut parts = public.split_whitespace();
     match (output.status.success(), parts.next(), parts.next()) {
         (true, Some(kind), Some(data)) => Ok(format!("{kind} {data}")),
-        _ => bail!("Could not read this computer's key for sandboxes."),
+        _ => bail!("Could not read this computer's key for cloud sandboxes."),
     }
 }
 
@@ -446,7 +445,7 @@ async fn connect(
             Err(error) => return Err(error),
         }
     }
-    let issued = issued.context("Could not connect to the sandbox in time; try again.")?;
+    let issued = issued.context("Could not connect to the cloud sandbox in time; try again.")?;
 
     // Certificates and known hosts for this connection only; removed when it ends.
     let session = dir.join(format!("session-{}", uuid::Uuid::new_v4()));
@@ -492,7 +491,7 @@ async fn connect(
             "GlobalKnownHostsFile=/dev/null".into(),
         ])
     };
-    // The host's forwarding-only user carries the connection to the sandbox's SSH port.
+    // The host's forwarding-only user carries the connection to the cloud sandbox's SSH port.
     let proxy = std::iter::once("ssh".to_owned())
         .chain(common(&jump_cert)?.into_iter().map(|a| {
             if a.contains(' ') {
@@ -536,7 +535,7 @@ async fn connect(
         }
         drop(spinner);
         if !answered {
-            bail!("Could not connect to the sandbox in time; try again.");
+            bail!("Could not connect to the cloud sandbox in time; try again.");
         }
     }
     let mut ssh = Command::new("ssh");
@@ -575,7 +574,7 @@ async fn connect(
     drop(cleanup);
     if status.code() == Some(255) {
         eprintln!(
-            "\nThe connection to the sandbox was lost (it may have paused while idle). Run {} to resume it and reconnect.",
+            "\nThe connection to the cloud sandbox was lost (it may have paused while idle). Run {} to resume it and reconnect.",
             command(format!("stashbase sandboxes connect {}", reference(&sandbox)))
         );
     }
@@ -654,7 +653,11 @@ Match host stashbase-* exec "'{exe}' sandboxes ssh-prepare %n"
     let ssh_dir = home.join(".ssh");
     fs::create_dir_all(&ssh_dir)?;
     let user_config = ssh_dir.join("config");
-    let existing = fs::read_to_string(&user_config).unwrap_or_default();
+    let existing = match fs::read_to_string(&user_config) {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).context("Could not read the SSH config."),
+    };
     let include = format!("Include {}", quoted(&file)?);
     if !existing.lines().any(|line| line.trim() == include) {
         // At the top: an Include after a Host block would only apply inside that block.
@@ -683,7 +686,7 @@ async fn ssh_prepare(api_key: &str, alias: &str) -> Result<()> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        bail!("{alias} is not a sandbox name or ID.");
+        bail!("{alias} is not a cloud sandbox name or ID.");
     }
     let dir = sandboxes_dir()?;
     let public_key = load_or_create_key(&dir)?;
@@ -701,7 +704,7 @@ async fn ssh_prepare(api_key: &str, alias: &str) -> Result<()> {
     let sandbox = if sandbox.state == "running" {
         sandbox
     } else {
-        eprintln!("Resuming sandbox {}...", reference(&sandbox));
+        eprintln!("Resuming cloud sandbox {}...", reference(&sandbox));
         wait_until_running(api_key, &sandbox.id).await?
     };
     let mut issued = None;
@@ -717,7 +720,7 @@ async fn ssh_prepare(api_key: &str, alias: &str) -> Result<()> {
             Err(error) => return Err(error),
         }
     }
-    let issued = issued.context("Could not connect to the sandbox in time; try again.")?;
+    let issued = issued.context("Could not connect to the cloud sandbox in time; try again.")?;
     let (jump_host, jump_port) = issued
         .jump
         .address
@@ -794,5 +797,5 @@ async fn ssh_prepare(api_key: &str, alias: &str) -> Result<()> {
         }
         sleep(Duration::from_millis(500)).await;
     }
-    bail!("Could not connect to the sandbox in time; try again.")
+    bail!("Could not connect to the cloud sandbox in time; try again.")
 }

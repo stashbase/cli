@@ -83,19 +83,19 @@ impl std::error::Error for Refused {}
 
 fn message(code: &str, status: u16) -> &'static str {
     match code {
-        "sandbox_not_found" => "No such sandbox among yours in this workspace.",
-        "sandbox_limit_reached" => "The workspace has reached its sandbox limit. Delete one first.",
-        "sandbox_name_taken" => "You already have a sandbox with this name.",
-        "access_suspended" => "Sandbox access is suspended for this account. Contact support.",
+        "sandbox_not_found" => "No such cloud sandbox among yours in this workspace.",
+        "sandbox_limit_reached" => "The workspace has reached its cloud sandbox limit. Delete one first.",
+        "sandbox_name_taken" => "You already have a cloud sandbox with this name.",
+        "access_suspended" => "Cloud sandbox access is suspended for this account. Contact support.",
         "sandbox_trial_card_required" => {
             "Start the free trial in the dashboard first (Agents > Sandboxes): it needs a card check, no charge."
         }
-        "sandbox_hours_exhausted" => "This period's sandbox hours are used up.",
-        "sandbox_not_running" => "The sandbox is not running.",
-        "sandbox_not_paused" => "The sandbox is not paused.",
-        "conflict.terminal_unavailable" => "The sandbox is starting or changing state; try again shortly.",
+        "sandbox_hours_exhausted" => "This period's cloud sandbox hours are used up.",
+        "sandbox_not_running" => "The cloud sandbox is not running.",
+        "sandbox_not_paused" => "The cloud sandbox is not paused.",
+        "conflict.terminal_unavailable" => "The cloud sandbox is starting or changing state; try again shortly.",
         "key_not_allowed" => {
-            "This API key may not use sandboxes. Create one with the Manage sandboxes permission in the dashboard."
+            "This API key may not use cloud sandboxes. Create one with the Manage sandboxes permission in the dashboard."
         }
         "two_factor_required" => {
             "Connecting needs two-factor authentication on your account. Turn it on in the dashboard."
@@ -103,7 +103,7 @@ fn message(code: &str, status: u16) -> &'static str {
         "invalid_request" => "The request was not valid (check the name and repository link).",
         "rate_limited" => "Too many requests; wait a minute and try again.",
         _ if status == 401 => "The API key was not accepted. Log in again with `stashbase setup`.",
-        _ if status == 404 => "Sandboxes are not available on this server.",
+        _ if status == 404 => "Cloud sandboxes are not available on this server.",
         _ => "The request failed on the server.",
     }
 }

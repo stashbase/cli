@@ -1,0 +1,363 @@
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    fs::{self, File},
+    io::IsTerminal,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use anyhow::{bail, ensure, Context, Result};
+
+use super::{command, sandboxes, spin, ssh_config, wait_with_spinner, Refused, Sandbox};
+use crate::{
+    cmd::agent::AgentRunCommand,
+    config::config::select_agent_profile,
+    exit::Exit,
+    handlers::{
+        run::entry::shell_quote,
+        ssh::{
+            profile_source_name, ssh_agent_command_with_options, ssh_agent_options,
+            LOCATE_CONFIG_DIR,
+        },
+    },
+    models::agent::SandboxBackend,
+    utils::spinner::{new_spinner, Streams},
+};
+
+pub(crate) async fn handle_cloud_agent_run(
+    cmd: &AgentRunCommand,
+    api_key: &str,
+    silent: bool,
+) -> Result<Exit> {
+    if cmd.docker_sandbox == Some(true)
+        || cmd.docker_image.is_some()
+        || cmd.docker_dockerfile.is_some()
+    {
+        let flag = if cmd.docker_image.is_some() {
+            "--docker-image"
+        } else if cmd.docker_dockerfile.is_some() {
+            "--docker-dockerfile"
+        } else {
+            "--docker-sandbox"
+        };
+        bail!("Cloud sandboxes run agents with the native sandbox; drop {flag}.");
+    }
+    ensure!(
+        cmd.policy_file.is_none(),
+        "Use --profile to select a global or repository profile for a cloud sandbox."
+    );
+
+    let cwd = std::env::current_dir()?.canonicalize()?;
+    let root = PathBuf::from(
+        git_line(&cwd, &["rev-parse", "--show-toplevel"])
+            .context("Run `stashbase agent run --cloud` inside a Git repository.")?,
+    )
+    .canonicalize()?;
+    ensure!(
+        fs::symlink_metadata(root.join(".git")).is_ok_and(|info| info.is_dir()),
+        "Running in a cloud sandbox requires a checkout with its own .git directory."
+    );
+    let folder = root
+        .file_name()
+        .and_then(OsStr::to_str)
+        .context("The repository folder needs a UTF-8 name.")?;
+    let remote_repo = format!("/home/agent/work/{folder}");
+    let remote_cwd = format!(
+        "{remote_repo}/{}",
+        cwd.strip_prefix(&root)?
+            .to_str()
+            .context("The working directory needs a UTF-8 path.")?
+            .replace(std::path::MAIN_SEPARATOR, "/")
+    );
+
+    let selected = select_agent_profile(&cmd.profile, cmd.profile_source)?.with_context(|| {
+        format!(
+            "Agent profile '{}' was not found in the selected profile source.",
+            cmd.profile
+        )
+    })?;
+    let profile = &selected.loaded.profile;
+    ensure!(
+        profile.sandbox.backend.with_cli_override(cmd.docker_sandbox) == SandboxBackend::Native,
+        "Cloud sandboxes run agents with the native sandbox; pass --docker-sandbox=false to override the profile."
+    );
+    ensure!(
+        cmd.resume.is_none() && !cmd.worktree.unwrap_or(profile.workspace.worktree),
+        "Cloud sandboxes use the current Git checkout. Drop --resume and use --worktree=false if worktrees are enabled."
+    );
+    ensure!(
+        !api_key.is_empty(),
+        "A Stashbase API key is required to create a cloud sandbox. Run `stashbase setup`."
+    );
+
+    let files = repo_files(&root)?;
+    let global_profile = if selected.from_directory {
+        let path = &selected.loaded.path;
+        ensure!(
+            path.strip_prefix(&root).is_ok_and(|relative| files.contains(relative))
+                && path.canonicalize()?.strip_prefix(&root).is_ok_and(|relative| files.contains(relative)),
+            "Repository profile '{}' must be included in the Git file list to run in a cloud sandbox. Track the profile or use a global profile.",
+            cmd.profile
+        );
+        None
+    } else {
+        let profile = File::open(&selected.loaded.path)
+            .context("Could not open the global agent profile.")?;
+        Some(profile)
+    };
+
+    let default_name;
+    let name = match cmd.cloud_name.as_deref() {
+        Some(name) => name,
+        None => {
+            let branch = git_line(&root, &["branch", "--show-current"])?;
+            default_name = default_cloud_name(
+                folder,
+                if branch.is_empty() {
+                    "detached"
+                } else {
+                    &branch
+                },
+            );
+            &default_name
+        }
+    };
+    let created = create_cloud_sandbox(cmd, api_key, name, silent).await?;
+    let reconnect = command(format!("stashbase sandboxes connect {}", created.id));
+    if !silent {
+        eprintln!(
+            "Cloud sandbox {} created. Reconnect with {reconnect}.",
+            created.id
+        );
+    }
+
+    async {
+        wait_with_spinner(api_key, &created, "Starting", silent).await?;
+        let config = ssh_config(api_key, silent).await?;
+        let host = format!("stashbase-{}", created.id);
+        let ssh = |tty: &str, script: &str| {
+            duct::cmd(
+                "ssh",
+                [
+                    OsStr::new("-F"), config.as_os_str(),
+                    OsStr::new("-o"), OsStr::new("BatchMode=yes"),
+                    OsStr::new("-o"), OsStr::new("ConnectTimeout=15"),
+                    OsStr::new(tty), OsStr::new(&host), OsStr::new(script),
+                ],
+            )
+            .env("STASHBASE_API_KEY", api_key)
+        };
+
+        upload_repo(|script| ssh("-T", script), &remote_repo, &root, files, silent)?;
+        if let Some(profile) = global_profile {
+            let filename = selected.loaded.path.file_name().and_then(OsStr::to_str)
+                .context("The global agent profile needs a UTF-8 filename.")?;
+            let script = format!(
+                r#"{LOCATE_CONFIG_DIR}umask 077; mkdir -p -- "$dir/agents" && cat > "$dir/agents"/{}"#,
+                shell_quote(filename)
+            );
+            ssh("-T", &script)
+                .stdin_file(profile)
+                .run()
+                .context("Could not copy the global agent profile over SSH.")?;
+        }
+
+        let remote = add_git_remote(&root, &host, &remote_repo, &created.id)?;
+        if !silent {
+            eprintln!("Fetch the agent's commits with {}.", command(format!("git fetch {remote}")));
+        }
+
+        let agent = ssh_agent_command_with_options(
+            &remote_cwd,
+            &cmd.profile,
+            profile_source_name(cmd.profile_source),
+            &cmd.command,
+            &ssh_agent_options(cmd),
+        );
+        let mut script = format!(
+            "mkdir -p -- {} || exit\n\
+             tmux has-session -t '=main' 2>/dev/null || tmux new-session -d -s main || exit\n\
+             tmux new-window -t main: -n agent sh -c {} || exit",
+            shell_quote(&remote_cwd),
+            shell_quote(&agent)
+        );
+        let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let tty = if interactive {
+            script.push_str("\ninfocmp \"$TERM\" >/dev/null 2>&1 || export TERM=xterm-256color\nexec tmux attach-session -t '=main'");
+            "-t"
+        } else {
+            "-T"
+        };
+        let status = ssh(tty, &script)
+            .unchecked()
+            .run()
+            .context("Could not start SSH to launch the agent.")?
+            .status;
+        ensure!(status.success(), "The SSH session ended with {status}.");
+        Ok(Exit::ok())
+    }
+    .await
+    .with_context(|| format!("Cloud sandbox {}. Reconnect with {reconnect}.", created.id))
+}
+
+fn default_cloud_name(folder: &str, branch: &str) -> String {
+    let mut name = format!("{folder}-{branch}")
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    name.truncate(40);
+    if name.is_empty() {
+        return "repo-branch".to_owned();
+    }
+    name.trim_end_matches('-').to_owned()
+}
+
+async fn create_cloud_sandbox(
+    cmd: &AgentRunCommand,
+    api_key: &str,
+    name: &str,
+    silent: bool,
+) -> Result<Sandbox> {
+    ensure!(
+        name.len() <= 40
+            && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            && !name.starts_with('-') && !name.ends_with('-'),
+        "Use a cloud sandbox name of up to 40 lowercase letters, digits and hyphens, beginning and ending with a letter or digit."
+    );
+    let resources = cmd.cloud_size.unwrap_or_default().resources();
+    let mut candidate = name.to_owned();
+    let mut number = 2;
+    loop {
+        let result = spin(
+            silent,
+            sandboxes::create(api_key, Some(&candidate), None, None, resources),
+        )
+        .await;
+        match result {
+            Err(error)
+                if !name.is_empty()
+                    && matches!(error.downcast_ref::<Refused>(), Some(r) if r.code == "sandbox_name_taken") =>
+            {
+                let suffix = format!("-{number}");
+                let prefix = &name[..name.len().min(40 - suffix.len())];
+                candidate = format!("{}{suffix}", prefix.trim_end_matches('-'));
+                number += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn git_output(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .output()
+        .context("Could not start Git.")?;
+    ensure!(
+        output.status.success(),
+        "`git {}` failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr).trim_end()
+    );
+    Ok(output.stdout)
+}
+
+fn git_line(root: &Path, args: &[&str]) -> Result<String> {
+    let line = String::from_utf8(git_output(root, args)?)?;
+    Ok(line.strip_suffix('\n').unwrap_or(&line).to_owned())
+}
+
+fn repo_files(root: &Path) -> Result<BTreeSet<PathBuf>> {
+    let mut files = BTreeSet::new();
+    let listed = git_output(root, &["ls-files", "-co", "--exclude-standard", "-z"])?;
+    for bytes in listed
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+    {
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            Path::new(OsStr::from_bytes(bytes))
+        };
+        #[cfg(not(unix))]
+        let path = Path::new(std::str::from_utf8(bytes)?);
+
+        // A tracked path can be missing or replaced with a directory or a symlink.
+        // Never follow a symlink in a parent component into files outside Git's list.
+        let parents_are_directories = path
+            .ancestors()
+            .skip(1)
+            .all(|parent| fs::symlink_metadata(root.join(parent)).is_ok_and(|info| info.is_dir()));
+        if parents_are_directories
+            && fs::symlink_metadata(root.join(path))
+                .is_ok_and(|info| info.is_file() || info.is_symlink())
+        {
+            files.insert(path.to_owned());
+        }
+    }
+    // Include all Git metadata explicitly, so tar can use --no-recursion for the entire archive.
+    for entry in ignore::WalkBuilder::new(root.join(".git"))
+        .standard_filters(false)
+        .build()
+    {
+        let entry = entry.context("Could not read the .git directory.")?;
+        files.insert(entry.path().strip_prefix(root)?.to_owned());
+    }
+    Ok(files)
+}
+
+fn upload_repo(
+    ssh: impl FnOnce(&str) -> duct::Expression,
+    remote_repo: &str,
+    root: &Path,
+    files: BTreeSet<PathBuf>,
+    silent: bool,
+) -> Result<()> {
+    let _spinner = (!silent && std::io::stderr().is_terminal()).then(|| {
+        new_spinner(
+            "Copying the Git checkout to the cloud sandbox...",
+            Streams::Stderr,
+        )
+    });
+    let mut list = Vec::new();
+    for file in files {
+        list.extend_from_slice(file.as_os_str().as_encoded_bytes());
+        list.push(0);
+    }
+    let script = format!(
+        "mkdir -p -- \"$HOME/work\" && mkdir -- {repo} && tar -xzf - -C {repo}",
+        repo = shell_quote(remote_repo),
+    );
+    duct::cmd("tar", ["-czf", "-", "--no-recursion", "--null", "-T", "-"])
+        .dir(root)
+        .stdin_bytes(list)
+        .pipe(ssh(&script))
+        .run()
+        .context("Could not copy the Git checkout over SSH.")?;
+    Ok(())
+}
+
+fn add_git_remote(root: &Path, host: &str, repo: &str, id: &str) -> Result<String> {
+    let remotes = git_line(root, &["remote"])?;
+    let url = format!("{host}:{repo}");
+    let mut name = "sandbox".to_owned();
+    if remotes.lines().any(|remote| remote == name) {
+        let short_id: String = id
+            .strip_prefix("sbx_")
+            .unwrap_or(id)
+            .chars()
+            .take(8)
+            .collect();
+        name = format!("sandbox-{short_id}");
+    }
+    git_output(root, &["remote", "add", &name, &url])
+        .with_context(|| format!("Could not add the Git remote '{name}' for the cloud sandbox."))?;
+    Ok(name)
+}

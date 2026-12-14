@@ -987,6 +987,12 @@ pub async fn handle_cli(args: Cli) -> Exit {
                     handle_agent_profiles_command(agent_profiles, silent, raw_output).into_exit()
                 }
                 AgentSubcommand::Run(agent_run) => async {
+                    if agent_run.cloud {
+                        return crate::handlers::sandboxes::handle_cloud_agent_run(
+                            &agent_run, &api_key, silent,
+                        )
+                        .await;
+                    }
                     if agent_run.ssh.is_some() {
                         return crate::handlers::ssh::handle_ssh_agent_run(&agent_run, silent);
                     }
