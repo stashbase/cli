@@ -86,6 +86,7 @@ fn message(code: &str, status: u16) -> &'static str {
         "sandbox_not_found" => "No such sandbox among yours in this workspace.",
         "sandbox_limit_reached" => "The workspace has reached its sandbox limit. Delete one first.",
         "sandbox_name_taken" => "You already have a sandbox with this name.",
+        "access_suspended" => "Sandbox access is suspended for this account. Contact support.",
         "sandbox_trial_card_required" => {
             "Start the free trial in the dashboard first (Agents > Sandboxes): it needs a card check, no charge."
         }
