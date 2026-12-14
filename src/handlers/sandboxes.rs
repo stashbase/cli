@@ -225,6 +225,25 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
                 ),
             )?;
         }
+        SandboxSubcommand::Rename(args) => {
+            let name = args.name.trim().to_lowercase();
+            let sandbox = find(api_key, &args.sandbox, quiet).await?;
+            let renamed = spin(quiet, sandboxes::rename(api_key, &sandbox.id, &name)).await?;
+            done(
+                &renamed,
+                if name.is_empty() {
+                    format!("Sandbox {} has no name now.", sandbox.id)
+                } else {
+                    // ssh-config lists sandboxes by name, so editors need the new one.
+                    format!(
+                        "Sandbox {} is now {}. If you use {}, run it again so editors show the new name.",
+                        sandbox.id,
+                        name,
+                        command("stashbase sandboxes ssh-config".into())
+                    )
+                },
+            )?;
+        }
         SandboxSubcommand::SshConfig(_) => {
             let file = ssh_config(api_key, quiet).await?;
             if !silent {

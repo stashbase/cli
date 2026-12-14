@@ -179,6 +179,12 @@ pub async fn change(api_key: &str, id: &str, action: &str) -> Result<Sandbox> {
     .await
 }
 
+/// An empty name removes it.
+pub async fn rename(api_key: &str, id: &str, name: &str) -> Result<Sandbox> {
+    let body = serde_json::json!({ "name": name });
+    send(http(api_key, reqwest::Method::PATCH, &format!("/{id}"))?.json(&body)).await
+}
+
 pub async fn delete(api_key: &str, id: &str) -> Result<Sandbox> {
     send(http(api_key, reqwest::Method::DELETE, &format!("/{id}"))?).await
 }

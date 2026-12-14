@@ -21,6 +21,8 @@ pub enum SandboxSubcommand {
     Resume(SandboxTarget),
     /// Restart a sandbox that is stuck: it boots again with its files kept; running programs stop
     Restart(SandboxRestart),
+    /// Rename a sandbox; its ID stays the same
+    Rename(SandboxRename),
     /// Delete a sandbox and its files for good
     Delete(SandboxDelete),
     /// Set up `ssh stashbase-<name>` for ssh, scp, rsync and editors like VS Code (Remote-SSH)
@@ -99,6 +101,18 @@ pub struct SandboxRestart {
     /// Restart without asking for confirmation (required in scripts)
     #[arg(long = "yes", short = 'y')]
     pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(override_usage = "sandboxes rename <SANDBOX> <NAME>")]
+pub struct SandboxRename {
+    /// Sandbox ID (sbx_…) or current name
+    #[arg(value_name = "SANDBOX")]
+    pub sandbox: String,
+
+    /// The new name: lowercase letters, digits and hyphens, unique among your sandboxes; "" removes it
+    #[arg(value_name = "NAME")]
+    pub name: String,
 }
 
 #[derive(Debug, Args)]
