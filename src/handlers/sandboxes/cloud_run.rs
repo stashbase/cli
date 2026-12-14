@@ -79,6 +79,11 @@ pub(crate) async fn handle_cloud_agent_run(
     })?;
     let profile = &selected.loaded.profile;
     ensure!(
+        profile.file.is_none(),
+        "Agent profile '{}' configures a local secrets file. Remove `file` and use Stashbase-managed secret bindings to run in a cloud sandbox.",
+        cmd.profile
+    );
+    ensure!(
         profile.sandbox.backend.with_cli_override(cmd.docker_sandbox) == SandboxBackend::Native,
         "Cloud sandboxes run agents with the native sandbox; pass --docker-sandbox=false to override the profile."
     );
