@@ -235,21 +235,31 @@ pub(crate) async fn handle_cloud_agent_run(
             &cmd.command,
             &ssh_agent_options(cmd),
         );
+        // A new cloud sandbox has no tmux session yet: the agent becomes its first window (0),
+        // as in the dashboard. Only an existing session gets it as an extra window.
         // Every tmux call needs a terminal the cloud sandbox knows (Ghostty's, for one, is not
         // installed there), so fall back before the first one, not only before attaching.
         let mut script = format!(
             "infocmp \"$TERM\" >/dev/null 2>&1 || export TERM=xterm-256color\n\
              mkdir -p -- {} || exit\n\
-             tmux has-session -t '=main' 2>/dev/null || tmux new-session -d -s main || exit\n\
-             tmux new-window -t main: -n agent -c {} {} || exit",
-            shell_quote(&remote_cwd),
+             agent={}\n\
+             cwd={}\n\
+             repo={}\n\
+             {TRUST_REPO}\n\
+             if tmux has-session -t '=main' 2>/dev/null; then\n\
+             tmux new-window -t main: -n agent -c \"$cwd\" \"$agent\" || exit\n\
+             else\n\
+             tmux new-session -d -s main -n agent -c \"$cwd\" \"$agent\" || exit\n\
+             fi",
             shell_quote(&remote_cwd),
             // The window stays after the agent exits, with a shell in the repository, so an
             // early failure (and its message) is visible instead of the window just closing.
             shell_quote(&format!(
                 "sh -c {}; exec \"$SHELL\" -l",
                 shell_quote(&agent)
-            ))
+            )),
+            shell_quote(&remote_cwd),
+            shell_quote(&remote_repo),
         );
         let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
         let tty = if interactive {
@@ -275,6 +285,17 @@ pub(crate) async fn handle_cloud_agent_run(
         )
     })
 }
+
+/// Mark the copied repository ($repo) as trusted for Claude Code, Codex and Gemini, as the
+/// dashboard's sandboxes do: the user chose to run an agent in their own repository, so the
+/// agents' trust prompts would only ask again. Best effort; a failure leaves the prompt.
+const TRUST_REPO: &str = r#"f=$HOME/.claude.json; [ -s "$f" ] || echo '{}' > "$f"
+jq --arg d "$repo" '.projects[$d].hasTrustDialogAccepted = true' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+mkdir -p "$HOME/.codex" "$HOME/.gemini"
+printf '\n[projects."%s"]\ntrust_level = "trusted"\n' "$repo" >> "$HOME/.codex/config.toml"
+f=$HOME/.gemini/trustedFolders.json; [ -s "$f" ] || echo '{}' > "$f"
+jq --arg d "$repo" '.[$d] = "TRUST_FOLDER"' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+true"#;
 
 /// The repository's .git/config without credentials in http(s) remote URLs
 /// (`https://user:token@host/...` becomes `https://host/...`), and whether any were found.
