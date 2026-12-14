@@ -32,11 +32,19 @@ pub async fn handle_sandbox_command(
     silent: bool,
 ) -> Result<()> {
     run(cmd, &api_key, json, silent).await.map_err(|error| {
-        if needs_printing(&error) {
-            anyhow::anyhow!("\n{}", error.to_string().red_if_tty_stderr())
-        } else {
-            error
+        if !needs_printing(&error) {
+            return error;
         }
+        // Server refusals print as the CLI's structured API errors; local failures as a line.
+        if let Some(refused) = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<Refused>())
+        {
+            if let Ok(document) = refused.output().format_error_output(json) {
+                return anyhow::anyhow!("\n{document}");
+            }
+        }
+        anyhow::anyhow!("\n{}", error.to_string().red_if_tty_stderr())
     })
 }
 
@@ -312,7 +320,14 @@ async fn find(api_key: &str, target: &str, quiet: bool) -> Result<Sandbox> {
         .await?
         .into_iter()
         .find(|s| s.id == target || s.name.as_deref() == Some(target))
-        .with_context(|| format!("No cloud sandbox {target} among yours in this workspace."))
+        // The same error the API gives for an unknown ID, so it prints the same way.
+        .ok_or_else(|| {
+            Refused {
+                status: 404,
+                code: "sandbox_not_found".to_owned(),
+            }
+            .into()
+        })
 }
 
 async fn only_one(api_key: &str, quiet: bool) -> Result<Sandbox> {

@@ -81,6 +81,33 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+impl Refused {
+    /// The CLI's structured error (API Error, code, message, hint; or JSON with --json), like
+    /// every other command's API errors.
+    pub fn output(&self) -> crate::models::api_client::OutputError {
+        crate::models::api_client::OutputError::Generic(
+            crate::models::api_client::GenericOutputError {
+                message: message(&self.code, self.status).to_owned(),
+                code: (!self.code.is_empty()).then(|| self.code.clone()),
+                status: Some(self.status),
+                hint: hint(&self.code).map(str::to_owned),
+                details: None,
+            },
+        )
+    }
+}
+
+fn hint(code: &str) -> Option<&'static str> {
+    match code {
+        "sandbox_not_found" => Some("Run `stashbase sandboxes list` to see your cloud sandboxes."),
+        "sandbox_limit_reached" => Some("Delete one with `stashbase sandboxes delete <SANDBOX>`."),
+        "sandbox_not_running" | "sandbox_not_paused" => {
+            Some("Check its state with `stashbase sandboxes list`.")
+        }
+        _ => None,
+    }
+}
+
 fn message(code: &str, status: u16) -> &'static str {
     match code {
         "sandbox_not_found" => "No such cloud sandbox among yours in this workspace.",
