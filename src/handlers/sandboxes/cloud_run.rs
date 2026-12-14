@@ -157,6 +157,19 @@ pub(crate) async fn handle_cloud_agent_run(
             &default_name
         }
     };
+    // Only this repository is copied: folders the profile adds from the laptop are skipped there.
+    let extra: Vec<&str> = profile
+        .workspace
+        .extra_paths
+        .iter()
+        .map(|entry| entry.path())
+        .collect();
+    if !extra.is_empty() && !silent {
+        eprintln!(
+            "Extra paths {} are not copied to the cloud sandbox; the agent won't see them there.",
+            extra.join(", ")
+        );
+    }
     check_secret_bindings(&profile.secrets, api_key, silent).await?;
     let created = create_cloud_sandbox(cmd, api_key, name, silent).await?;
     let reconnect = command(format!("stashbase sandboxes connect {}", created.id));
@@ -184,7 +197,19 @@ pub(crate) async fn handle_cloud_agent_run(
             .env("STASHBASE_API_KEY", api_key)
         };
 
+        // .git/config goes separately, with credentials removed from remote URLs: a token in an
+        // https URL would otherwise land in the cloud sandbox.
+        let mut files = files;
+        files.remove(Path::new(".git/config"));
         upload_repo(|script| ssh("-T", script), &remote_repo, &root, files, silent)?;
+        let (git_config, stripped) = git_config_without_credentials(&root)?;
+        ssh("-T", &format!("cat > {}/.git/config", shell_quote(&remote_repo)))
+            .stdin_bytes(git_config)
+            .run()
+            .context("Could not copy the Git configuration over SSH.")?;
+        if stripped && !silent {
+            eprintln!("Left out credentials found in remote URLs of .git/config.");
+        }
         if let Some(profile) = global_profile {
             let filename = selected.loaded.path.file_name().and_then(OsStr::to_str)
                 .context("The global agent profile needs a UTF-8 filename.")?;
@@ -210,16 +235,25 @@ pub(crate) async fn handle_cloud_agent_run(
             &cmd.command,
             &ssh_agent_options(cmd),
         );
+        // Every tmux call needs a terminal the cloud sandbox knows (Ghostty's, for one, is not
+        // installed there), so fall back before the first one, not only before attaching.
         let mut script = format!(
-            "mkdir -p -- {} || exit\n\
+            "infocmp \"$TERM\" >/dev/null 2>&1 || export TERM=xterm-256color\n\
+             mkdir -p -- {} || exit\n\
              tmux has-session -t '=main' 2>/dev/null || tmux new-session -d -s main || exit\n\
-             tmux new-window -t main: -n agent sh -c {} || exit",
+             tmux new-window -t main: -n agent -c {} {} || exit",
             shell_quote(&remote_cwd),
-            shell_quote(&agent)
+            shell_quote(&remote_cwd),
+            // The window stays after the agent exits, with a shell in the repository, so an
+            // early failure (and its message) is visible instead of the window just closing.
+            shell_quote(&format!(
+                "sh -c {}; exec \"$SHELL\" -l",
+                shell_quote(&agent)
+            ))
         );
         let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
         let tty = if interactive {
-            script.push_str("\ninfocmp \"$TERM\" >/dev/null 2>&1 || export TERM=xterm-256color\nexec tmux attach-session -t '=main'");
+            script.push_str("\nexec tmux attach-session -t '=main'");
             "-t"
         } else {
             "-T"
@@ -233,7 +267,28 @@ pub(crate) async fn handle_cloud_agent_run(
         Ok(Exit::ok())
     }
     .await
-    .with_context(|| format!("Cloud sandbox {}. Reconnect with {reconnect}.", created.id))
+    .with_context(|| {
+        format!(
+            "Cloud sandbox {} keeps running. Reconnect with {reconnect}, or delete it with {}.",
+            created.id,
+            command(format!("stashbase sandboxes delete {}", created.id))
+        )
+    })
+}
+
+/// The repository's .git/config without credentials in http(s) remote URLs
+/// (`https://user:token@host/...` becomes `https://host/...`), and whether any were found.
+fn git_config_without_credentials(root: &Path) -> Result<(Vec<u8>, bool)> {
+    static CREDENTIALS: once_cell::sync::Lazy<regex::bytes::Regex> =
+        once_cell::sync::Lazy::new(|| {
+            regex::bytes::Regex::new(r"(?i)\b(https?://)[^/@\s]+@").expect("valid regex")
+        });
+    let config = fs::read(root.join(".git/config")).context("Could not read .git/config.")?;
+    let stripped = CREDENTIALS.is_match(&config);
+    Ok((
+        CREDENTIALS.replace_all(&config, &b"$1"[..]).into_owned(),
+        stripped,
+    ))
 }
 
 async fn check_secret_bindings(

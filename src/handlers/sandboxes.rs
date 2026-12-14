@@ -57,6 +57,12 @@ struct SandboxRow {
     created: String,
 }
 
+/// Set by Stashbase for every process in a cloud sandbox. Not `STASHBASE_SANDBOX`, which the CLI
+/// sets only for the agent sessions it isolates.
+pub fn in_cloud_sandbox() -> bool {
+    std::env::var("STASHBASE_CLOUD_SANDBOX").is_ok_and(|value| value == "1")
+}
+
 fn state_label(state: &str) -> String {
     match state {
         "running" => state.green_if_tty(),

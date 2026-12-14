@@ -360,7 +360,7 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
     // 4. Runtime. A Stashbase cloud sandbox is already its own VM: Docker
     // inside it would isolate nothing more, so the native sandbox is used
     // without asking (it still enforces the file blocks below).
-    if in_cloud_sandbox() {
+    if crate::handlers::sandboxes::in_cloud_sandbox() {
         println!("Running in a Stashbase cloud sandbox: the VM is the boundary, using the native sandbox.");
         partial.docker = false;
     } else {
@@ -491,12 +491,6 @@ fn prompt_secrets(theme: &ColorfulTheme) -> Result<Vec<SecretGrant>> {
             allow_writes,
         });
     }
-}
-
-/// Set by Stashbase for every process in a cloud sandbox. Not
-/// `STASHBASE_SANDBOX`, which the CLI sets only for agent sessions it isolates.
-fn in_cloud_sandbox() -> bool {
-    std::env::var("STASHBASE_CLOUD_SANDBOX").is_ok_and(|value| value == "1")
 }
 
 fn print_summary(answers: &WizardAnswers, path: &str) {
