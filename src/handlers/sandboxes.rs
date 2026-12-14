@@ -14,7 +14,9 @@ use tokio::time::sleep;
 use crate::{
     api::sandboxes::{self, Refused, Sandbox},
     cmd::sandboxes::{SandboxCommand, SandboxConnect, SandboxSubcommand},
+    exit::{needs_printing, ReportedFailure},
     handlers::run::entry::shell_quote,
+    telemetry::event::ErrorKind,
     utils::{
         interaction::{confirm_opt, confirm_text},
         output::{get_formatted_json_string, ColorizeIfColoredOutput},
@@ -29,9 +31,13 @@ pub async fn handle_sandbox_command(
     json: bool,
     silent: bool,
 ) -> Result<()> {
-    run(cmd, &api_key, json, silent)
-        .await
-        .map_err(|error| anyhow::anyhow!("\n{}", error.to_string().red_if_tty_stderr()))
+    run(cmd, &api_key, json, silent).await.map_err(|error| {
+        if needs_printing(&error) {
+            anyhow::anyhow!("\n{}", error.to_string().red_if_tty_stderr())
+        } else {
+            error
+        }
+    })
 }
 
 /// A sandbox as `sandboxes list` shows it.
@@ -311,11 +317,14 @@ async fn only_one(api_key: &str, quiet: bool) -> Result<Sandbox> {
             command("stashbase sandboxes create".into())
         ),
         1 => Ok(list.remove(0)),
-        _ => bail!(
-            "You have several cloud sandboxes: name one, e.g. {} (see {}).",
-            command("stashbase sandboxes connect <ID or name>".into()),
-            command("stashbase sandboxes list".into())
-        ),
+        _ => {
+            eprintln!(
+                "\nYou have several cloud sandboxes: name one, e.g. {} (see {}).",
+                command("stashbase sandboxes connect <ID or name>".into()),
+                command("stashbase sandboxes list".into())
+            );
+            Err(ReportedFailure::new(ErrorKind::Other))
+        }
     }
 }
 
