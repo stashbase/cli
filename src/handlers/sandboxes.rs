@@ -76,9 +76,9 @@ fn label(sandbox: &Sandbox) -> String {
     }
 }
 
-/// Runs a request behind the usual spinner (none in JSON or silent mode).
+/// Runs a request behind the usual spinner in an interactive terminal.
 async fn spin<T>(quiet: bool, request: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-    let spinner = (!quiet).then(request_spinner);
+    let spinner = (!quiet && std::io::stderr().is_terminal()).then(request_spinner);
     let result = request.await;
     drop(spinner);
     result

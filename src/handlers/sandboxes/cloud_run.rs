@@ -2,7 +2,7 @@ use std::{
     collections::BTreeSet,
     ffi::OsStr,
     fs::{self, File},
-    io::IsTerminal,
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -323,13 +323,19 @@ fn repo_files(root: &Path) -> Result<BTreeSet<PathBuf>> {
             files.insert(path.to_owned());
         }
     }
-    // Include all Git metadata explicitly, so tar can use --no-recursion for the entire archive.
+    // Enumerate Git metadata so tar can use --no-recursion. Skip transient entries
+    // like the fsmonitor daemon's Unix socket.
     for entry in ignore::WalkBuilder::new(root.join(".git"))
         .standard_filters(false)
         .build()
     {
         let entry = entry.context("Could not read the .git directory.")?;
-        files.insert(entry.path().strip_prefix(root)?.to_owned());
+        if entry
+            .file_type()
+            .is_some_and(|kind| kind.is_dir() || kind.is_file() || kind.is_symlink())
+        {
+            files.insert(entry.path().strip_prefix(root)?.to_owned());
+        }
     }
     Ok(files)
 }
@@ -341,7 +347,7 @@ fn upload_repo(
     files: BTreeSet<PathBuf>,
     silent: bool,
 ) -> Result<()> {
-    let _spinner = (!silent && std::io::stderr().is_terminal()).then(|| {
+    let spinner = (!silent && std::io::stderr().is_terminal()).then(|| {
         new_spinner(
             "Copying the Git checkout to the cloud sandbox...",
             Streams::Stderr,
@@ -356,14 +362,21 @@ fn upload_repo(
         "mkdir -p -- \"$HOME/work\" && mkdir -- {repo} && tar -xzf - -C {repo}",
         repo = shell_quote(remote_repo),
     );
-    // macOS tar can add both xattr headers and AppleDouble files to the archive.
-    duct::cmd(
-        "tar",
+    // Use the system tar on macOS, where --no-fflags is a bsdtar-specific option.
+    let tar = if cfg!(target_os = "macos") {
+        "/usr/bin/tar"
+    } else {
+        "tar"
+    };
+    let result = duct::cmd(
+        tar,
         [
             "-czf",
             "-",
             "--no-recursion",
             "--no-xattrs",
+            #[cfg(target_os = "macos")]
+            "--no-fflags",
             "--null",
             "-T",
             "-",
@@ -373,8 +386,19 @@ fn upload_repo(
     .dir(root)
     .stdin_bytes(list)
     .pipe(ssh(&script))
-    .run()
-    .context("Could not copy the Git checkout over SSH.")?;
+    .stdout_to_stderr()
+    .stderr_capture()
+    .unchecked()
+    .run();
+    drop(spinner);
+
+    let output = result.context("Could not copy the Git checkout over SSH.")?;
+    std::io::stderr().write_all(&output.stderr)?;
+    ensure!(
+        output.status.success(),
+        "Could not copy the Git checkout over SSH ({}).",
+        output.status
+    );
     Ok(())
 }
 
