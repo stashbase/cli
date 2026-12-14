@@ -102,7 +102,11 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
                     args.name.as_deref(),
                     repo.as_deref(),
                     args.agent.as_deref(),
-                    if args.size == "4gb" { (2, 4096) } else { (1, 2048) },
+                    if args.size == "4gb" {
+                        (2, 4096)
+                    } else {
+                        (1, 2048)
+                    },
                 ),
             )
             .await?;
@@ -510,12 +514,8 @@ async fn connect(
     // A sandbox counts as running once it boots; its SSH answers a moment later (a new one about
     // two seconds). Try a quiet connection until it answers, for up to about 20 seconds.
     {
-        let spinner = (!quiet && std::io::stderr().is_terminal()).then(|| {
-            new_spinner(
-                "Connecting...",
-                Streams::Stderr,
-            )
-        });
+        let spinner = (!quiet && std::io::stderr().is_terminal())
+            .then(|| new_spinner("Connecting...", Streams::Stderr));
         let mut answered = false;
         for _ in 0..40 {
             let probe = Command::new("ssh")
@@ -678,7 +678,11 @@ async fn ssh_prepare(api_key: &str, alias: &str) -> Result<()> {
     let target = alias
         .strip_prefix("stashbase-")
         .context("Use a host name like stashbase-<name or ID>.")?;
-    if target.is_empty() || !target.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    if target.is_empty()
+        || !target
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
         bail!("{alias} is not a sandbox name or ID.");
     }
     let dir = sandboxes_dir()?;
@@ -747,17 +751,38 @@ async fn ssh_prepare(api_key: &str, alias: &str) -> Result<()> {
         ),
     )?;
     // Written last: its age is what tells a second run that everything is fresh.
-    fs::write(&guest_cert, format!("{}\n", issued.guest.certificate.trim()))?;
+    fs::write(
+        &guest_cert,
+        format!("{}\n", issued.guest.certificate.trim()),
+    )?;
     // A sandbox that just started takes a moment before its SSH answers.
     for _ in 0..40 {
         let probe = Command::new("ssh")
             .args(["-F", "/dev/null", "-i"])
             .arg(&key)
             .args(["-o", &format!("CertificateFile={}", quoted(&guest_cert)?)])
-            .args(["-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"])
-            .args(["-o", &format!("UserKnownHostsFile={}", quoted(&known_hosts)?)])
-            .args(["-o", "StrictHostKeyChecking=yes", "-o", "GlobalKnownHostsFile=/dev/null"])
-            .args(["-o", &format!("ProxyCommand=sh {}", quoted(&out.join("proxy"))?)])
+            .args([
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+            ])
+            .args([
+                "-o",
+                &format!("UserKnownHostsFile={}", quoted(&known_hosts)?),
+            ])
+            .args([
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "GlobalKnownHostsFile=/dev/null",
+            ])
+            .args([
+                "-o",
+                &format!("ProxyCommand=sh {}", quoted(&out.join("proxy"))?),
+            ])
             .arg(format!("{}@{}", issued.guest.user, alias))
             .arg("true")
             .stdin(std::process::Stdio::null())

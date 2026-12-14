@@ -357,20 +357,27 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
         .map(str::to_string)
         .collect();
 
-    // 4. Runtime.
-    let Some(backend) = select(
-        &theme,
-        "Sandbox",
-        &[
-            "Native (built-in OS sandbox)",
-            "Docker (requires Docker running)",
-        ],
-        0,
-    )?
-    else {
-        return Ok(None);
-    };
-    partial.docker = backend == 1;
+    // 4. Runtime. A Stashbase cloud sandbox is already its own VM: Docker
+    // inside it would isolate nothing more, so the native sandbox is used
+    // without asking (it still enforces the file blocks below).
+    if in_cloud_sandbox() {
+        println!("Running in a Stashbase cloud sandbox: the VM is the boundary, using the native sandbox.");
+        partial.docker = false;
+    } else {
+        let Some(backend) = select(
+            &theme,
+            "Sandbox",
+            &[
+                "Native (built-in OS sandbox)",
+                "Docker (requires Docker running)",
+            ],
+            0,
+        )?
+        else {
+            return Ok(None);
+        };
+        partial.docker = backend == 1;
+    }
 
     // 5. Files. The same paths are written either way, so the profile stays
     // protected if a run switches it to native with `--docker-sandbox=false`.
@@ -484,6 +491,12 @@ fn prompt_secrets(theme: &ColorfulTheme) -> Result<Vec<SecretGrant>> {
             allow_writes,
         });
     }
+}
+
+/// Set by Stashbase for every process in a cloud sandbox. Not
+/// `STASHBASE_SANDBOX`, which the CLI sets only for agent sessions it isolates.
+fn in_cloud_sandbox() -> bool {
+    std::env::var("STASHBASE_CLOUD_SANDBOX").is_ok_and(|value| value == "1")
 }
 
 fn print_summary(answers: &WizardAnswers, path: &str) {
