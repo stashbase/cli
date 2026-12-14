@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     ffi::OsStr,
     fs::{self, File},
     io::{IsTerminal, Write},
@@ -11,6 +11,7 @@ use anyhow::{bail, ensure, Context, Result};
 
 use super::{command, sandboxes, spin, ssh_config, wait_with_spinner, Refused, Sandbox};
 use crate::{
+    api::secrets,
     cmd::agent::{AgentProfileSource, AgentRunCommand},
     config::config::select_agent_profile,
     exit::Exit,
@@ -21,8 +22,15 @@ use crate::{
             LOCATE_CONFIG_DIR,
         },
     },
-    models::agent::SandboxBackend,
-    utils::spinner::{new_spinner, Streams},
+    models::{
+        agent::{AgentSecretsProfile, SandboxBackend},
+        api_client::GetRequestApiResponse,
+        secrets::SecretMetadataListResponse,
+    },
+    utils::{
+        spinner::{new_spinner, Streams},
+        validation::validate_project_environment_identifier,
+    },
 };
 
 pub(crate) async fn handle_cloud_agent_run(
@@ -149,6 +157,7 @@ pub(crate) async fn handle_cloud_agent_run(
             &default_name
         }
     };
+    check_secret_bindings(&profile.secrets, api_key, silent).await?;
     let created = create_cloud_sandbox(cmd, api_key, name, silent).await?;
     let reconnect = command(format!("stashbase sandboxes connect {}", created.id));
     if !silent {
@@ -225,6 +234,64 @@ pub(crate) async fn handle_cloud_agent_run(
     }
     .await
     .with_context(|| format!("Cloud sandbox {}. Reconnect with {reconnect}.", created.id))
+}
+
+async fn check_secret_bindings(
+    profile: &AgentSecretsProfile,
+    api_key: &str,
+    silent: bool,
+) -> Result<()> {
+    if profile.bindings.is_empty() {
+        return Ok(());
+    }
+    let (Some(project), Some(environment)) = (&profile.project, &profile.environment) else {
+        bail!("Set both project and environment in [secrets] to use secret bindings in a cloud sandbox.");
+    };
+    validate_project_environment_identifier(project, environment, true)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+    let metadata: SecretMetadataListResponse = spin(silent, async {
+        match secrets::list_secret_metadata(
+            api_key.to_owned(),
+            Some(project.clone()),
+            Some(environment.clone()),
+        )
+        .await
+        {
+            Ok(GetRequestApiResponse::Ok(response)) => serde_json::from_str(&response.text)
+                .context("Could not read the secrets metadata response."),
+            Ok(GetRequestApiResponse::Err(error)) | Err(error) => {
+                bail!("{}", error.format_error_output(false)?)
+            }
+        }
+    })
+    .await
+    .with_context(|| format!("Could not verify secret bindings for {project}/{environment}."))?;
+
+    let availability: HashMap<_, _> = metadata
+        .secrets
+        .iter()
+        .map(|secret| (secret.name.as_str(), secret.has_value))
+        .collect();
+    let mut unavailable = BTreeSet::new();
+    for (name, binding) in &profile.bindings {
+        let source = binding.from.as_deref().unwrap_or(name);
+        match availability.get(source) {
+            Some(true) => {}
+            Some(false) => {
+                unavailable.insert(format!("{source} (unset)"));
+            }
+            None => {
+                unavailable.insert(format!("{source} (missing)"));
+            }
+        }
+    }
+    ensure!(
+        unavailable.is_empty(),
+        "Required secrets are unavailable in {project}/{environment}.\n{}",
+        unavailable.into_iter().collect::<Vec<_>>().join(", ")
+    );
+    Ok(())
 }
 
 fn default_cloud_name(folder: &str, branch: &str) -> String {

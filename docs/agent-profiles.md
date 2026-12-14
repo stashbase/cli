@@ -73,6 +73,8 @@ repository profile travels with the checkout. The CLI copies a selected global o
 untracked profile to the cloud sandbox's global profile directory and loads it from there.
 Use Stashbase-managed bindings for secrets. Cloud runs reject profiles that set
 `file`, including profiles that use it to override Stashbase-managed secrets.
+Before creating the cloud sandbox, the CLI uses your laptop's credentials to check
+that each bound source secret exists and has a value. The check reads metadata only.
 
 The default size is `2gb` (1 vCPU and 2 GiB of memory). Use `--cloud-size 4gb` for
 2 vCPUs and 4 GiB. The default name combines the repository folder and branch, with
