@@ -11,7 +11,7 @@ use anyhow::{bail, ensure, Context, Result};
 
 use super::{command, sandboxes, spin, ssh_config, wait_with_spinner, Refused, Sandbox};
 use crate::{
-    cmd::agent::AgentRunCommand,
+    cmd::agent::{AgentProfileSource, AgentRunCommand},
     config::config::select_agent_profile,
     exit::Exit,
     handlers::{
@@ -92,19 +92,40 @@ pub(crate) async fn handle_cloud_agent_run(
     );
 
     let files = repo_files(&root)?;
-    let global_profile = if selected.from_directory {
-        let path = &selected.loaded.path;
-        ensure!(
-            path.strip_prefix(&root).is_ok_and(|relative| files.contains(relative))
-                && path.canonicalize()?.strip_prefix(&root).is_ok_and(|relative| files.contains(relative)),
-            "Repository profile '{}' must be included in the Git file list to run in a cloud sandbox. Track the profile or use a global profile.",
-            cmd.profile
-        );
+    let profile_path = &selected.loaded.path;
+    let ships_with_repo = if selected.from_directory {
+        let relative = profile_path.strip_prefix(&root)?;
+        let tracked = git_output(
+            &root,
+            &[
+                "--literal-pathspecs",
+                "ls-files",
+                "--cached",
+                "-z",
+                "--",
+                relative
+                    .to_str()
+                    .context("The agent profile needs a UTF-8 path.")?,
+            ],
+        )?;
+        !tracked.is_empty()
+            && files.contains(relative)
+            && profile_path
+                .canonicalize()?
+                .strip_prefix(&root)
+                .is_ok_and(|target| files.contains(target))
+    } else {
+        false
+    };
+    let global_profile = if ships_with_repo {
         None
     } else {
-        let profile = File::open(&selected.loaded.path)
-            .context("Could not open the global agent profile.")?;
-        Some(profile)
+        Some(File::open(profile_path).context("Could not open the selected agent profile.")?)
+    };
+    let remote_profile_source = if ships_with_repo {
+        cmd.profile_source
+    } else {
+        AgentProfileSource::Global
     };
 
     let default_name;
@@ -171,7 +192,7 @@ pub(crate) async fn handle_cloud_agent_run(
         let agent = ssh_agent_command_with_options(
             &remote_cwd,
             &cmd.profile,
-            profile_source_name(cmd.profile_source),
+            profile_source_name(remote_profile_source),
             &cmd.command,
             &ssh_agent_options(cmd),
         );

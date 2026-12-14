@@ -68,9 +68,9 @@ stashbase agent run --cloud --cloud-size 2gb --profile my-profile --profile-sour
 ```
 
 Each run creates a cloud sandbox. The CLI copies the checkout with its current branch,
-uncommitted changes, unpushed commits and non-ignored untracked files. A global profile
-is copied separately. A repository profile travels with the checkout when Git includes
-it in the transfer.
+uncommitted changes, unpushed commits and non-ignored untracked files. A tracked
+repository profile travels with the checkout. The CLI copies a selected global or
+untracked profile to the cloud sandbox's global profile directory and loads it from there.
 
 The default size is `2gb` (1 vCPU and 2 GiB of memory). Use `--cloud-size 4gb` for
 2 vCPUs and 4 GiB. The default name combines the repository folder and branch, with
