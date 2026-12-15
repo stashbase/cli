@@ -292,20 +292,27 @@ pub(crate) async fn handle_cloud_agent_run(
 const TRUST_REPO: &str = r#"f=$HOME/.claude.json; [ -s "$f" ] || echo '{}' > "$f"
 jq --arg d "$repo" '.projects[$d].hasTrustDialogAccepted = true' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 mkdir -p "$HOME/.codex" "$HOME/.gemini"
-printf '\n[projects."%s"]\ntrust_level = "trusted"\n' "$repo" >> "$HOME/.codex/config.toml"
+k=$(printf '%s' "$repo" | sed 's/[\\"]/\\&/g')
+printf '\n[projects."%s"]\ntrust_level = "trusted"\n' "$k" >> "$HOME/.codex/config.toml"
 f=$HOME/.gemini/trustedFolders.json; [ -s "$f" ] || echo '{}' > "$f"
 jq --arg d "$repo" '.[$d] = "TRUST_FOLDER"' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 true"#;
 
-/// The repository's .git/config without credentials in http(s) remote URLs
-/// (`https://user:token@host/...` becomes `https://host/...`), and whether any were found.
+/// The repository's .git/config without credentials: in http(s) remote URLs
+/// (`https://user:token@host/...` becomes `https://host/...`) and in `extraheader` settings
+/// (CI checkouts store an Authorization header there), which are dropped. Also whether any were found.
 fn git_config_without_credentials(root: &Path) -> Result<(Vec<u8>, bool)> {
     static CREDENTIALS: once_cell::sync::Lazy<regex::bytes::Regex> =
         once_cell::sync::Lazy::new(|| {
             regex::bytes::Regex::new(r"(?i)\b(https?://)[^/@\s]+@").expect("valid regex")
         });
+    // `extraheader = ...` in any section (http, http "<url>"), case-insensitive like Git.
+    static HEADER: once_cell::sync::Lazy<regex::bytes::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::bytes::Regex::new(r"(?im)^[ \t]*extraheader[ \t]*=.*(\r?\n)?").expect("valid regex")
+    });
     let config = fs::read(root.join(".git/config")).context("Could not read .git/config.")?;
-    let stripped = CREDENTIALS.is_match(&config);
+    let stripped = CREDENTIALS.is_match(&config) || HEADER.is_match(&config);
+    let config = HEADER.replace_all(&config, &b""[..]);
     Ok((
         CREDENTIALS.replace_all(&config, &b"$1"[..]).into_owned(),
         stripped,
@@ -445,7 +452,24 @@ fn git_line(root: &Path, args: &[&str]) -> Result<String> {
 
 fn repo_files(root: &Path) -> Result<BTreeSet<PathBuf>> {
     let mut files = BTreeSet::new();
-    let listed = git_output(root, &["ls-files", "-co", "--exclude-standard", "-z"])?;
+    let mut listed = git_output(root, &["ls-files", "-co", "--exclude-standard", "-z"])?;
+    // Files of initialized submodules (their gitlink folders are skipped below). Git can't
+    // combine --recurse-submodules with untracked files, so this is a second, tracked-only list.
+    listed.push(0);
+    listed.extend(git_output(
+        root,
+        &["ls-files", "--recurse-submodules", "-z"],
+    )?);
+    // Each submodule's .git file points into .git/modules (copied below), so it stays a repo.
+    for entry in git_output(root, &["ls-files", "--stage", "-z"])?.split(|byte| *byte == 0) {
+        if let Some(path) = entry.strip_prefix(b"160000 ") {
+            if let Some(tab) = path.iter().position(|byte| *byte == b'\t') {
+                listed.push(0);
+                listed.extend_from_slice(&path[tab + 1..]);
+                listed.extend_from_slice(b"/.git");
+            }
+        }
+    }
     for bytes in listed
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())

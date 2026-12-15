@@ -722,11 +722,13 @@ async fn ssh_prepare(api_key: &str, alias: &str) -> Result<()> {
     let public_key = load_or_create_key(&dir)?;
     let out = dir.join("ssh").join(alias);
     let guest_cert = out.join("guest-cert.pub");
-    if fs::metadata(&guest_cert)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < Duration::from_secs(20))
+    // Only an ID is reused without asking: a name can move to another sandbox (rename).
+    if target.starts_with("sbx_")
+        && fs::metadata(&guest_cert)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < Duration::from_secs(20))
     {
         return Ok(());
     }
