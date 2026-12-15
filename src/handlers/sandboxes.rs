@@ -6,7 +6,7 @@ pub(crate) use cloud_run::handle_cloud_agent_run;
 
 use std::{fs, io::IsTerminal, path::Path, process::Command, time::Duration};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use directories::ProjectDirs;
 use tabled::Tabled;
 use tokio::time::sleep;
@@ -271,13 +271,15 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
             let file = ssh_config(api_key, quiet).await?;
             if !silent {
                 println!(
-                    "Added {} to your SSH config (~/.ssh/config).\nConnect with {}, or use the same name in scp, rsync or VS Code Remote-SSH. A paused cloud sandbox resumes when you connect. Run this again to list new cloud sandboxes in editors.",
+                    "Added {} to your SSH config (~/.ssh/config).\nConnect with {}, or use the same name in scp, rsync or VS Code Remote-SSH. A paused cloud sandbox resumes when you connect. Run this again after creating or renaming a cloud sandbox to refresh its SSH name.",
                     file.display(),
                     command("ssh stashbase-<name or ID>".into())
                 );
             }
         }
-        SandboxSubcommand::SshPrepare(target) => ssh_prepare(api_key, &target.sandbox).await?,
+        SandboxSubcommand::SshPrepare(target) => {
+            ssh_prepare(api_key, &target.host, target.alias.as_deref()).await?
+        }
         SandboxSubcommand::Delete(args) => {
             let sandbox = find(api_key, &args.sandbox, quiet).await?;
             if !args.yes {
@@ -644,37 +646,53 @@ async fn ssh_config(api_key: &str, quiet: bool) -> Result<std::path::PathBuf> {
         bail!("The stashbase executable's path cannot be used in an SSH config: {exe}");
     }
     let key = dir.join("id_ed25519");
-    let hosts = dir.join("ssh");
+    let hosts = dir.join("ssh-by-id");
     let file = dir.join("ssh_config");
-    // Editors such as VS Code list only hosts named in the config, not the wildcard below; any
-    // stashbase-<name or ID> works either way.
-    let listed: String = spin(quiet, sandboxes::list(api_key))
-        .await?
+    let sandboxes = spin(quiet, sandboxes::list(api_key)).await?;
+    let aliases: String = sandboxes
         .iter()
+        .filter(|s| is_ssh_sandbox_id(&s.id))
         .filter(|s| !matches!(s.state.as_str(), "deleting" | "deleted" | "error"))
-        .map(|s| format!("Host stashbase-{}\n", s.name.as_deref().unwrap_or(&s.id)))
+        .filter_map(|s| {
+            let name = s.name.as_deref()?;
+            (is_ssh_sandbox_target(name) && !is_ssh_sandbox_id(name))
+                .then(|| format!("Host stashbase-{name}\n  HostName stashbase-{}\n", s.id))
+        })
         .collect();
     let config = format!(
-        r#"# Written by `stashbase sandboxes ssh-config`; run it again to rewrite this file.
-Match host stashbase-* exec "'{exe}' sandboxes ssh-prepare %n"
+        r#"# Written by `stashbase sandboxes ssh-config`; run it again to refresh names for editors.
+{aliases}
+Host stashbase-*
+  ControlPath none
+
+Match originalhost stashbase-* host stashbase-sbx_* exec "'{exe}' sandboxes ssh-prepare %h --alias %n"
   User agent
   IdentityFile {key}
-  CertificateFile "{hosts}/%n/guest-cert.pub"
+  CertificateFile "{hosts}/%h/guest-cert.pub"
   IdentitiesOnly yes
-  UserKnownHostsFile "{hosts}/%n/known_hosts"
+  UserKnownHostsFile "{hosts}/%h/known_hosts"
   GlobalKnownHostsFile /dev/null
   StrictHostKeyChecking yes
-  ProxyCommand sh "{hosts}/%n/proxy"
+  ProxyCommand sh "{hosts}/%h/proxy"
   ServerAliveInterval 15
 
-# Your sandboxes when this file was written, for editors' host lists. Run `stashbase sandboxes
-# ssh-config` again to refresh it.
-{listed}"#,
+# A stale alias or failed preparation must stop before SSH opens a connection.
+Host stashbase-*
+  ProxyCommand false
+
+Host *
+"#,
         key = quoted(&key)?,
         hosts = quoted(&hosts)?.trim_matches('"'),
     );
     fs::create_dir_all(&hosts)?;
-    fs::write(&file, config)?;
+    // SSH may be reading the old mappings while another process refreshes them.
+    let temporary = file.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&temporary, config)?;
+    if let Err(error) = fs::rename(&temporary, &file) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).context("Could not replace the sandbox SSH config.");
+    }
 
     let home = directories::BaseDirs::new()
         .context("Could not find your home directory.")?
@@ -704,27 +722,44 @@ Match host stashbase-* exec "'{exe}' sandboxes ssh-prepare %n"
     Ok(file)
 }
 
-/// Run by ssh before it connects to `stashbase-<name or ID>`: resumes the sandbox if needed and writes
-/// its certificates, known hosts and proxy command. Quiet unless something fails (ssh shows
-/// stderr), and quick when they were written a moment ago (ssh may read its config twice).
-async fn ssh_prepare(api_key: &str, alias: &str) -> Result<()> {
-    let target = alias
-        .strip_prefix("stashbase-")
-        .context("Use a host name like stashbase-<name or ID>.")?;
-    if target.is_empty()
-        || !target
+fn is_ssh_sandbox_target(target: &str) -> bool {
+    !target.is_empty()
+        && target
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        bail!("{alias} is not a cloud sandbox name or ID.");
-    }
+}
+
+fn is_ssh_sandbox_id(target: &str) -> bool {
+    target
+        .strip_prefix("sbx_")
+        .is_some_and(is_ssh_sandbox_target)
+}
+
+/// Check the name against the immutable ID selected by the SSH config, then prepare that ID.
+async fn ssh_prepare(api_key: &str, host: &str, alias: Option<&str>) -> Result<()> {
+    let target = host
+        .strip_prefix("stashbase-")
+        .filter(|target| is_ssh_sandbox_id(target))
+        .context("Run `stashbase sandboxes ssh-config` to refresh cloud sandbox SSH names.")?;
+    let alias = alias.unwrap_or(host);
+    let name = alias
+        .strip_prefix("stashbase-")
+        .filter(|name| is_ssh_sandbox_target(name))
+        .context("Invalid cloud sandbox SSH name.")?;
+    let sandbox = find(api_key, name, true).await?;
+    ensure!(
+        sandbox.id == target,
+        "Cloud sandbox SSH name {alias} has changed. Run `stashbase sandboxes ssh-config` to refresh it."
+    );
+
     let dir = sandboxes_dir()?;
     let public_key = load_or_create_key(&dir)?;
-    let out = dir.join("ssh").join(alias);
+    let out = dir.join("ssh-by-id").join(host);
     let guest_cert = out.join("guest-cert.pub");
-    // Only an ID is reused without asking: a name can move to another sandbox (rename).
-    if target.starts_with("sbx_")
-        && fs::metadata(&guest_cert)
+    let cached_id = out.join("sandbox-id");
+    if sandbox.state == "running"
+        && fs::read_to_string(&cached_id).is_ok_and(|id| id == sandbox.id)
+        && fs::metadata(&cached_id)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
@@ -732,7 +767,6 @@ async fn ssh_prepare(api_key: &str, alias: &str) -> Result<()> {
     {
         return Ok(());
     }
-    let sandbox = find(api_key, target, true).await?;
     let sandbox = if sandbox.state == "running" {
         sandbox
     } else {
@@ -759,6 +793,11 @@ async fn ssh_prepare(api_key: &str, alias: &str) -> Result<()> {
         .rsplit_once(':')
         .context("The server sent an invalid host address.")?;
     fs::create_dir_all(&out)?;
+    match fs::remove_file(&cached_id) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let key = dir.join("id_ed25519");
     let jump_cert = out.join("jump-cert.pub");
     let known_hosts = out.join("known_hosts");
@@ -769,7 +808,7 @@ async fn ssh_prepare(api_key: &str, alias: &str) -> Result<()> {
             "{} {}\n{} {}\n",
             known_host(jump_host, jump_port),
             issued.jump.host_key.trim(),
-            alias,
+            host,
             issued.guest.host_key.trim()
         ),
     )?;
@@ -785,7 +824,6 @@ async fn ssh_prepare(api_key: &str, alias: &str) -> Result<()> {
             user = issued.jump.user,
         ),
     )?;
-    // Written last: its age is what tells a second run that everything is fresh.
     fs::write(
         &guest_cert,
         format!("{}\n", issued.guest.certificate.trim()),
@@ -818,13 +856,14 @@ async fn ssh_prepare(api_key: &str, alias: &str) -> Result<()> {
                 "-o",
                 &format!("ProxyCommand=sh {}", quoted(&out.join("proxy"))?),
             ])
-            .arg(format!("{}@{}", issued.guest.user, alias))
+            .arg(format!("{}@{}", issued.guest.user, host))
             .arg("true")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
         if matches!(probe, Ok(status) if status.success()) {
+            fs::write(&cached_id, &sandbox.id)?;
             return Ok(());
         }
         sleep(Duration::from_millis(500)).await;

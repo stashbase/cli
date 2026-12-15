@@ -105,6 +105,10 @@ pub(crate) async fn handle_cloud_agent_run(
     );
 
     let files = repo_files(&root)?;
+    let git_config = cloud_git_config(&root)?;
+    let codex_trust = toml::to_string(&serde_json::json!({
+        "projects": { (&remote_repo): { "trust_level": "trusted" } }
+    }))?;
     let profile_path = &selected.loaded.path;
     let ships_with_repo = if selected.from_directory {
         let relative = profile_path.strip_prefix(&root)?;
@@ -197,19 +201,11 @@ pub(crate) async fn handle_cloud_agent_run(
             .env("STASHBASE_API_KEY", api_key)
         };
 
-        // .git/config goes separately, with credentials removed from remote URLs: a token in an
-        // https URL would otherwise land in the cloud sandbox.
-        let mut files = files;
-        files.remove(Path::new(".git/config"));
         upload_repo(|script| ssh("-T", script), &remote_repo, &root, files, silent)?;
-        let (git_config, stripped) = git_config_without_credentials(&root)?;
         ssh("-T", &format!("cat > {}/.git/config", shell_quote(&remote_repo)))
             .stdin_bytes(git_config)
             .run()
             .context("Could not copy the Git configuration over SSH.")?;
-        if stripped && !silent {
-            eprintln!("Left out credentials found in remote URLs of .git/config.");
-        }
         if let Some(profile) = global_profile {
             let filename = selected.loaded.path.file_name().and_then(OsStr::to_str)
                 .context("The global agent profile needs a UTF-8 filename.")?;
@@ -239,35 +235,56 @@ pub(crate) async fn handle_cloud_agent_run(
         // as in the dashboard. Only an existing session gets it as an extra window.
         // Every tmux call needs a terminal the cloud sandbox knows (Ghostty's, for one, is not
         // installed there), so fall back before the first one, not only before attaching.
-        let mut script = format!(
-            "infocmp \"$TERM\" >/dev/null 2>&1 || export TERM=xterm-256color\n\
-             mkdir -p -- {} || exit\n\
-             agent={}\n\
-             cwd={}\n\
-             repo={}\n\
-             {TRUST_REPO}\n\
-             if tmux has-session -t '=main' 2>/dev/null; then\n\
-             tmux new-window -t main: -n agent -c \"$cwd\" \"$agent\" || exit\n\
-             else\n\
-             tmux new-session -d -s main -n agent -c \"$cwd\" \"$agent\" || exit\n\
-             fi",
-            shell_quote(&remote_cwd),
-            // The window stays after the agent exits, with a shell in the repository, so an
-            // early failure (and its message) is visible instead of the window just closing.
-            shell_quote(&format!(
-                "sh -c {}; exec \"$SHELL\" -l",
-                shell_quote(&agent)
-            )),
+        let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let startup = if interactive {
+            ""
+        } else {
+            r#"state=$(mktemp -d /tmp/stashbase-cloud-start.XXXXXXXX) || exit
+trap 'rm -rf -- "$state"' EXIT
+agent="$agent $state""#
+        };
+        let agent_window = if interactive {
+            format!("sh -c {}; exec \"$SHELL\" -l", shell_quote(&agent))
+        } else {
+            // Pass the status directory as an argument to the pane's wrapper.
+            format!(
+                "sh -c {} startup",
+                shell_quote(&format!(
+                    r#": > "$1/started" || exit
+sh -c {}
+result=$?
+(printf '%s\n' "$result" > "$1/result") 2>/dev/null
+exec "$SHELL" -l"#,
+                    shell_quote(&agent),
+                ))
+            )
+        };
+        let finish = if interactive {
+            "exec tmux attach-session -t '=main'"
+        } else {
+            DETACHED_STARTUP_CHECK
+        };
+        let script = format!(
+            r#"infocmp "$TERM" >/dev/null 2>&1 || export TERM=xterm-256color
+cwd={}
+repo={}
+codex_trust={}
+agent={}
+mkdir -p -- "$cwd" || exit
+{TRUST_REPO}
+{startup}
+if tmux has-session -t '=main' 2>/dev/null; then
+    pane=$(tmux new-window -P -F '#{{pane_id}}' -t main: -n agent -c "$cwd" "$agent") || exit
+else
+    pane=$(tmux new-session -d -P -F '#{{pane_id}}' -s main -n agent -c "$cwd" "$agent") || exit
+fi
+{finish}"#,
             shell_quote(&remote_cwd),
             shell_quote(&remote_repo),
+            shell_quote(&codex_trust),
+            shell_quote(&agent_window),
         );
-        let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-        let tty = if interactive {
-            script.push_str("\nexec tmux attach-session -t '=main'");
-            "-t"
-        } else {
-            "-T"
-        };
+        let tty = if interactive { "-t" } else { "-T" };
         let status = ssh(tty, &script)
             .unchecked()
             .run()
@@ -286,37 +303,117 @@ pub(crate) async fn handle_cloud_agent_run(
     })
 }
 
+// Wait for the pane wrapper to run, then surface failures during a short startup window.
+const DETACHED_STARTUP_CHECK: &str = r#"for attempt in 1 2 3 4 5; do
+    [ ! -f "$state/started" ] || break
+    sleep 1
+done
+if [ ! -f "$state/started" ]; then
+    echo "The cloud agent did not start in tmux." >&2
+    exit 1
+fi
+sleep 2
+if [ -s "$state/result" ] && read -r result < "$state/result" && [ "$result" -ne 0 ]; then
+    echo "The cloud agent exited during startup (status $result)." >&2
+    tmux capture-pane -pt "$pane" >&2
+    exit "$result"
+fi
+exit 0"#;
+
 /// Mark the copied repository ($repo) as trusted for Claude Code, Codex and Gemini, as the
 /// dashboard's sandboxes do: the user chose to run an agent in their own repository, so the
 /// agents' trust prompts would only ask again. Best effort; a failure leaves the prompt.
 const TRUST_REPO: &str = r#"f=$HOME/.claude.json; [ -s "$f" ] || echo '{}' > "$f"
 jq --arg d "$repo" '.projects[$d].hasTrustDialogAccepted = true' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 mkdir -p "$HOME/.codex" "$HOME/.gemini"
-k=$(printf '%s' "$repo" | sed 's/[\\"]/\\&/g')
-printf '\n[projects."%s"]\ntrust_level = "trusted"\n' "$k" >> "$HOME/.codex/config.toml"
+printf '\n%s\n' "$codex_trust" >> "$HOME/.codex/config.toml"
 f=$HOME/.gemini/trustedFolders.json; [ -s "$f" ] || echo '{}' > "$f"
 jq --arg d "$repo" '.[$d] = "TRUST_FOLDER"' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 true"#;
 
-/// The repository's .git/config without credentials: in http(s) remote URLs
-/// (`https://user:token@host/...` becomes `https://host/...`) and in `extraheader` settings
-/// (CI checkouts store an Authorization header there), which are dropped. Also whether any were found.
-fn git_config_without_credentials(root: &Path) -> Result<(Vec<u8>, bool)> {
-    static CREDENTIALS: once_cell::sync::Lazy<regex::bytes::Regex> =
-        once_cell::sync::Lazy::new(|| {
-            regex::bytes::Regex::new(r"(?i)\b(https?://)[^/@\s]+@").expect("valid regex")
-        });
-    // `extraheader = ...` in any section (http, http "<url>"), case-insensitive like Git.
-    static HEADER: once_cell::sync::Lazy<regex::bytes::Regex> = once_cell::sync::Lazy::new(|| {
-        regex::bytes::Regex::new(r"(?im)^[ \t]*extraheader[ \t]*=.*(\r?\n)?").expect("valid regex")
-    });
-    let config = fs::read(root.join(".git/config")).context("Could not read .git/config.")?;
-    let stripped = CREDENTIALS.is_match(&config) || HEADER.is_match(&config);
-    let config = HEADER.replace_all(&config, &b""[..]);
-    Ok((
-        CREDENTIALS.replace_all(&config, &b"$1"[..]).into_owned(),
-        stripped,
-    ))
+/// Reconstruct the guest configuration from checkout settings and remotes only.
+fn cloud_git_config(root: &Path) -> Result<Vec<u8>> {
+    let entries = git_output(
+        root,
+        &["config", "--local", "--no-includes", "--null", "--list"],
+    )?;
+    let mut config = String::new();
+    for entry in entries
+        .split(|&byte| byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let entry = std::str::from_utf8(entry).context("Git configuration must be UTF-8.")?;
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+        let Some((section, variable)) = key.rsplit_once('.') else {
+            continue;
+        };
+        let (section, subsection) = section
+            .split_once('.')
+            .map_or((section, None), |(section, subsection)| {
+                (section, Some(subsection))
+            });
+        let allowed = matches!(
+            (section, subsection, variable),
+            (
+                "core",
+                None,
+                "repositoryformatversion"
+                    | "filemode"
+                    | "bare"
+                    | "ignorecase"
+                    | "symlinks"
+                    | "precomposeunicode"
+                    | "logallrefupdates",
+            ) | ("extensions", None, "objectformat" | "refstorage")
+                | ("branch", Some(_), "remote" | "merge" | "pushremote")
+                | (
+                    "remote",
+                    Some(_),
+                    "url" | "pushurl" | "fetch" | "push" | "tagopt"
+                )
+        );
+        if !allowed {
+            continue;
+        }
+
+        let mut clean_url = None;
+        if section == "remote" && matches!(variable, "url" | "pushurl") {
+            if let Some((scheme, _)) = value.split_once("://") {
+                let scheme = scheme.to_ascii_lowercase();
+                if !matches!(scheme.as_str(), "http" | "https" | "ssh" | "git") {
+                    continue;
+                }
+                let Ok(mut url) = reqwest::Url::parse(value) else {
+                    continue;
+                };
+                // Strip URL authentication material while keeping the SSH login name.
+                if url.set_password(None).is_err()
+                    || (matches!(scheme.as_str(), "http" | "https")
+                        && url.set_username("").is_err())
+                {
+                    continue;
+                }
+                url.set_query(None);
+                url.set_fragment(None);
+                clean_url = Some(url);
+            } else if value.contains("::") {
+                // Git remote helpers can carry arbitrary commands or authentication material.
+                continue;
+            }
+        }
+        let value = clean_url.as_ref().map_or(value, reqwest::Url::as_str);
+        let escape = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        match subsection {
+            Some(name) => config.push_str(&format!("[{section} \"{}\"]\n", escape(name))),
+            None => config.push_str(&format!("[{section}]\n")),
+        }
+        let value = escape(value)
+            .replace('\n', "\\n")
+            .replace('\t', "\\t")
+            .replace('\u{8}', "\\b");
+        config.push_str(&format!("\t{variable} = \"{value}\"\n"));
+    }
+    Ok(config.into_bytes())
 }
 
 async fn check_secret_bindings(
@@ -452,24 +549,14 @@ fn git_line(root: &Path, args: &[&str]) -> Result<String> {
 
 fn repo_files(root: &Path) -> Result<BTreeSet<PathBuf>> {
     let mut files = BTreeSet::new();
-    let mut listed = git_output(root, &["ls-files", "-co", "--exclude-standard", "-z"])?;
-    // Files of initialized submodules (their gitlink folders are skipped below). Git can't
-    // combine --recurse-submodules with untracked files, so this is a second, tracked-only list.
-    listed.push(0);
-    listed.extend(git_output(
-        root,
-        &["ls-files", "--recurse-submodules", "-z"],
-    )?);
-    // Each submodule's .git file points into .git/modules (copied below), so it stays a repo.
-    for entry in git_output(root, &["ls-files", "--stage", "-z"])?.split(|byte| *byte == 0) {
-        if let Some(path) = entry.strip_prefix(b"160000 ") {
-            if let Some(tab) = path.iter().position(|byte| *byte == b'\t') {
-                listed.push(0);
-                listed.extend_from_slice(&path[tab + 1..]);
-                listed.extend_from_slice(b"/.git");
-            }
-        }
-    }
+    let index = git_output(root, &["ls-files", "--stage", "-z"])?;
+    ensure!(
+        !index
+            .split(|&byte| byte == 0)
+            .any(|entry| entry.starts_with(b"160000 ")),
+        "Cloud runs do not support Git submodules."
+    );
+    let listed = git_output(root, &["ls-files", "-co", "--exclude-standard", "-z"])?;
     for bytes in listed
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
@@ -502,11 +589,18 @@ fn repo_files(root: &Path) -> Result<BTreeSet<PathBuf>> {
         .build()
     {
         let entry = entry.context("Could not read the .git directory.")?;
+        let relative = entry.path().strip_prefix(root)?;
+        if relative == Path::new(".git/config")
+            || relative == Path::new(".git/config.worktree")
+            || relative.starts_with(".git/modules")
+        {
+            continue;
+        }
         if entry
             .file_type()
             .is_some_and(|kind| kind.is_dir() || kind.is_file() || kind.is_symlink())
         {
-            files.insert(entry.path().strip_prefix(root)?.to_owned());
+            files.insert(relative.to_owned());
         }
     }
     Ok(files)

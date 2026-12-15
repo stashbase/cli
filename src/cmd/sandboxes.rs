@@ -47,7 +47,14 @@ pub enum SandboxSubcommand {
     SshConfig(SandboxSshConfig),
     /// Used by ssh itself (from `ssh-config`): resume the cloud sandbox and refresh its certificates
     #[command(hide = true)]
-    SshPrepare(SandboxTarget),
+    SshPrepare(SandboxSshPrepare),
+}
+
+#[derive(Debug, Args)]
+pub struct SandboxSshPrepare {
+    pub host: String,
+    #[arg(long)]
+    pub alias: Option<String>,
 }
 
 #[derive(Debug, Args)]
