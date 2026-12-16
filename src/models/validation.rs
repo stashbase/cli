@@ -22,6 +22,15 @@ pub enum InputValidationError {
     Webhook(WebhookInputValidationError),
     Scan(ScanInputValidationError),
     VirtualMachine(VirtualMachineInputValidationError),
+    CloudRun(CloudRunInputValidationError),
+}
+
+/// `agent run --cloud` refusals the user fixes in their command or checkout.
+#[derive(Debug, Serialize)]
+pub enum CloudRunInputValidationError {
+    Submodules,
+    DockerSandbox,
+    PolicyFile,
 }
 
 #[derive(Debug, Serialize)]
@@ -435,6 +444,7 @@ impl fmt::Display for InputValidationError {
             InputValidationError::YamlConfigFile(inner) => write!(f, "{}", inner),
             InputValidationError::Scan(inner) => write!(f, "{}", inner),
             InputValidationError::VirtualMachine(inner) => write!(f, "{}", inner),
+            InputValidationError::CloudRun(inner) => write!(f, "{}", inner),
             InputValidationError::MissingApiKey => {
                 writeln!(
                     f,
@@ -1060,6 +1070,37 @@ impl VirtualMachineInputValidationError {
     }
 }
 
+impl CloudRunInputValidationError {
+    pub fn message_and_hint(&self) -> (&'static str, Option<&'static str>) {
+        match self {
+            CloudRunInputValidationError::Submodules => (
+                "Cloud runs do not support Git submodules.",
+                Some("Run the agent locally for this repository, or create a cloud sandbox from the dashboard and clone it there with `git clone --recurse-submodules`."),
+            ),
+            CloudRunInputValidationError::DockerSandbox => (
+                "Cloud sandboxes run agents with the native sandbox.",
+                Some("Drop --docker-sandbox, --docker-image and --docker-dockerfile, or pass --docker-sandbox=false when the profile uses Docker."),
+            ),
+            CloudRunInputValidationError::PolicyFile => (
+                "Cloud runs need an agent profile, not a policy file.",
+                Some("Use --profile to select a global or repository profile."),
+            ),
+        }
+    }
+}
+
+impl fmt::Display for CloudRunInputValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let (msg, hint) = self.message_and_hint();
+        writeln!(f, "  Message: {msg}")?;
+        if let Some(hint) = hint {
+            write!(f, "  Hint: {hint}")
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl AgentSessionInputValidationError {
     pub fn message_and_hint(&self) -> (&'static str, Option<&'static str>) {
         match self {
@@ -1244,6 +1285,10 @@ impl InputValidationError {
                 MessageHint { message: m, hint: h, secrets: vec![] }
             }
             InputValidationError::VirtualMachine(inner) => {
+                let (m, h) = inner.message_and_hint();
+                MessageHint { message: m, hint: h, secrets: vec![] }
+            }
+            InputValidationError::CloudRun(inner) => {
                 let (m, h) = inner.message_and_hint();
                 MessageHint { message: m, hint: h, secrets: vec![] }
             }

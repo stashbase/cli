@@ -38,23 +38,17 @@ pub(crate) async fn handle_cloud_agent_run(
     api_key: &str,
     silent: bool,
 ) -> Result<Exit> {
+    use crate::models::validation::{CloudRunInputValidationError, InputValidationError};
+    let refuse = |e| anyhow::anyhow!(InputValidationError::CloudRun(e));
     if cmd.docker_sandbox == Some(true)
         || cmd.docker_image.is_some()
         || cmd.docker_dockerfile.is_some()
     {
-        let flag = if cmd.docker_image.is_some() {
-            "--docker-image"
-        } else if cmd.docker_dockerfile.is_some() {
-            "--docker-dockerfile"
-        } else {
-            "--docker-sandbox"
-        };
-        bail!("Cloud sandboxes run agents with the native sandbox; drop {flag}.");
+        return Err(refuse(CloudRunInputValidationError::DockerSandbox));
     }
-    ensure!(
-        cmd.policy_file.is_none(),
-        "Use --profile to select a global or repository profile for a cloud sandbox."
-    );
+    if cmd.policy_file.is_some() {
+        return Err(refuse(CloudRunInputValidationError::PolicyFile));
+    }
 
     let cwd = std::env::current_dir()?.canonicalize()?;
     let root = PathBuf::from(
@@ -91,10 +85,14 @@ pub(crate) async fn handle_cloud_agent_run(
         "Agent profile '{}' configures a local secrets file. Remove `file` and use Stashbase-managed secret bindings to run in a cloud sandbox.",
         cmd.profile
     );
-    ensure!(
-        profile.sandbox.backend.with_cli_override(cmd.docker_sandbox) == SandboxBackend::Native,
-        "Cloud sandboxes run agents with the native sandbox; pass --docker-sandbox=false to override the profile."
-    );
+    if profile
+        .sandbox
+        .backend
+        .with_cli_override(cmd.docker_sandbox)
+        != SandboxBackend::Native
+    {
+        return Err(refuse(CloudRunInputValidationError::DockerSandbox));
+    }
     ensure!(
         cmd.resume.is_none() && !cmd.worktree.unwrap_or(profile.workspace.worktree),
         "Cloud sandboxes use the current Git checkout. Drop --resume and use --worktree=false if worktrees are enabled."
@@ -569,12 +567,16 @@ fn git_line(root: &Path, args: &[&str]) -> Result<String> {
 fn repo_files(root: &Path) -> Result<BTreeSet<PathBuf>> {
     let mut files = BTreeSet::new();
     let index = git_output(root, &["ls-files", "--stage", "-z"])?;
-    ensure!(
-        !index
-            .split(|&byte| byte == 0)
-            .any(|entry| entry.starts_with(b"160000 ")),
-        "Cloud runs do not support Git submodules."
-    );
+    if index
+        .split(|&byte| byte == 0)
+        .any(|entry| entry.starts_with(b"160000 "))
+    {
+        return Err(anyhow::anyhow!(
+            crate::models::validation::InputValidationError::CloudRun(
+                crate::models::validation::CloudRunInputValidationError::Submodules
+            )
+        ));
+    }
     let listed = git_output(root, &["ls-files", "-co", "--exclude-standard", "-z"])?;
     for bytes in listed
         .split(|byte| *byte == 0)
