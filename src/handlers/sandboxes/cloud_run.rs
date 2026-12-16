@@ -39,15 +39,23 @@ pub(crate) async fn handle_cloud_agent_run(
     silent: bool,
 ) -> Result<Exit> {
     use crate::models::validation::{CloudRunInputValidationError, InputValidationError};
-    let refuse = |e| anyhow::anyhow!(InputValidationError::CloudRun(e));
+    // Same shape as the CLI's other validation errors: an empty line unless silent, then the
+    // message and hint, and the validation exit code.
+    let refuse = |e| {
+        if !silent {
+            eprintln!();
+        }
+        eprintln!("{}", InputValidationError::CloudRun(e));
+        Ok(Exit::failed(crate::telemetry::event::ErrorKind::Validation))
+    };
     if cmd.docker_sandbox == Some(true)
         || cmd.docker_image.is_some()
         || cmd.docker_dockerfile.is_some()
     {
-        return Err(refuse(CloudRunInputValidationError::DockerSandbox));
+        return refuse(CloudRunInputValidationError::DockerSandbox);
     }
     if cmd.policy_file.is_some() {
-        return Err(refuse(CloudRunInputValidationError::PolicyFile));
+        return refuse(CloudRunInputValidationError::PolicyFile);
     }
 
     let cwd = std::env::current_dir()?.canonicalize()?;
@@ -91,7 +99,7 @@ pub(crate) async fn handle_cloud_agent_run(
         .with_cli_override(cmd.docker_sandbox)
         != SandboxBackend::Native
     {
-        return Err(refuse(CloudRunInputValidationError::DockerSandbox));
+        return refuse(CloudRunInputValidationError::DockerSandbox);
     }
     ensure!(
         cmd.resume.is_none() && !cmd.worktree.unwrap_or(profile.workspace.worktree),
@@ -102,6 +110,12 @@ pub(crate) async fn handle_cloud_agent_run(
         "A Stashbase API key is required to create a cloud sandbox. Run `stashbase setup`."
     );
 
+    let has_submodules = git_output(&root, &["ls-files", "--stage", "-z"])?
+        .split(|&byte| byte == 0)
+        .any(|entry| entry.starts_with(b"160000 "));
+    if has_submodules {
+        return refuse(CloudRunInputValidationError::Submodules);
+    }
     let mut files = repo_files(&root)?;
     // Files the profile denies reading never leave the laptop: the agent couldn't read them in the
     // sandbox anyway, and anyone with a shell there could. Same matcher as local runs.
@@ -566,17 +580,6 @@ fn git_line(root: &Path, args: &[&str]) -> Result<String> {
 
 fn repo_files(root: &Path) -> Result<BTreeSet<PathBuf>> {
     let mut files = BTreeSet::new();
-    let index = git_output(root, &["ls-files", "--stage", "-z"])?;
-    if index
-        .split(|&byte| byte == 0)
-        .any(|entry| entry.starts_with(b"160000 "))
-    {
-        return Err(anyhow::anyhow!(
-            crate::models::validation::InputValidationError::CloudRun(
-                crate::models::validation::CloudRunInputValidationError::Submodules
-            )
-        ));
-    }
     let listed = git_output(root, &["ls-files", "-co", "--exclude-standard", "-z"])?;
     for bytes in listed
         .split(|byte| *byte == 0)
