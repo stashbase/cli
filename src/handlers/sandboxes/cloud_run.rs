@@ -104,7 +104,26 @@ pub(crate) async fn handle_cloud_agent_run(
         "A Stashbase API key is required to create a cloud sandbox. Run `stashbase setup`."
     );
 
-    let files = repo_files(&root)?;
+    let mut files = repo_files(&root)?;
+    // Files the profile denies reading never leave the laptop: the agent couldn't read them in the
+    // sandbox anyway, and anyone with a shell there could. Same matcher as local runs.
+    let base = std::env::current_dir().context("Could not read the current folder.")?;
+    let denied =
+        crate::handlers::run::fs_rules::parse_fs_rules(&profile.filesystem.deny_read, &base)
+            .map_err(|error| anyhow::anyhow!("Invalid deny_read entry: {error}"))?;
+    let skipped: Vec<PathBuf> = files
+        .iter()
+        .filter(|path| !path.starts_with(".git"))
+        .filter(|path| denied.iter().any(|rule| rule.matches(&root.join(path))))
+        .cloned()
+        .collect();
+    for path in &skipped {
+        files.remove(path);
+    }
+    if !skipped.is_empty() && !silent {
+        let names: Vec<String> = skipped.iter().map(|p| p.display().to_string()).collect();
+        eprintln!("Not copied (denied by the profile): {}", names.join(", "));
+    }
     let git_config = cloud_git_config(&root)?;
     let codex_trust = toml::to_string(&serde_json::json!({
         "projects": { (&remote_repo): { "trust_level": "trusted" } }
