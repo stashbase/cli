@@ -80,6 +80,8 @@ fn sandboxed_run_reaches_only_the_proxy() {
     });
 
     // 10: the proxy didn't answer through the bridge. 11: a direct connection got out.
+    // 12: the agent could open a Unix socket (docker.sock, the D-Bus bus, tmux are reachable
+    // that way). 13: the agent sees the host's processes.
     let port = proxy_address.port();
     let probe = format!(
         "exec 3<>/dev/tcp/127.0.0.1/{port} || exit 10
@@ -87,10 +89,15 @@ fn sandboxed_run_reaches_only_the_proxy() {
          read -r -n 4 reply <&3
          [ \"$reply\" = pong ] || exit 10
          if (exec 4<>/dev/tcp/1.1.1.1/80) 2>/dev/null; then exit 11; fi
+         if command -v python3 >/dev/null; then
+           python3 -c 'import socket; socket.socket(socket.AF_UNIX)' 2>/dev/null && exit 12
+         fi
+         [ \"$(ls /proc | grep -c '^[0-9]')\" -lt 10 ] || exit 13
          exit 0"
     );
     let output = Command::new(bwrap)
-        .args(["--die-with-parent", "--unshare-net", "--bind", "/", "/"])
+        .args(["--die-with-parent", "--unshare-net", "--unshare-pid"])
+        .args(["--bind", "/", "/"])
         .args(["--proc", "/proc", "--dev-bind", "/dev", "/dev", "--"])
         .args([BIN, "__stashbase-net-bridge"])
         .arg(&socket)
@@ -105,6 +112,8 @@ fn sandboxed_run_reaches_only_the_proxy() {
         Some(0) => {}
         Some(10) => panic!("the proxy was not reachable through the bridge: {stderr}"),
         Some(11) => panic!("a direct connection bypassed the proxy: {stderr}"),
+        Some(12) => panic!("the agent could open a Unix socket: {stderr}"),
+        Some(13) => panic!("the agent sees the host's processes: {stderr}"),
         other => panic!("the sandboxed probe failed ({other:?}): {stderr}"),
     }
 }
