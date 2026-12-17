@@ -39,7 +39,7 @@ if [ -z "$bin" ] && [ -x "$HOME/.local/bin/stashbase" ]; then bin="$HOME/.local/
 
 /// POSIX sh that sets `dir` to the CLI's config directory (the `directories`
 /// crate's choice for each OS).
-const LOCATE_CONFIG_DIR: &str = r#"if [ "$(uname -s)" = Darwin ]; then dir="$HOME/Library/Application Support/stashbase"; else dir="${XDG_CONFIG_HOME:-$HOME/.config}/stashbase"; fi
+pub(super) const LOCATE_CONFIG_DIR: &str = r#"if [ "$(uname -s)" = Darwin ]; then dir="$HOME/Library/Application Support/stashbase"; else dir="${XDG_CONFIG_HOME:-$HOME/.config}/stashbase"; fi
 "#;
 
 /// Exit code of the remote scripts when the CLI isn't installed there.
@@ -333,7 +333,7 @@ pub fn handle_ssh_agent_run(cmd: &AgentRunCommand, silent: bool) -> Result<Exit>
     Ok(Exit::code(status.code().unwrap_or(1)))
 }
 
-fn profile_source_name(source: AgentProfileSource) -> &'static str {
+pub(super) fn profile_source_name(source: AgentProfileSource) -> &'static str {
     match source {
         AgentProfileSource::Global => "global",
         AgentProfileSource::Directory => "directory",
@@ -350,7 +350,7 @@ fn ssh_agent_command(
     ssh_agent_command_with_options(remote_dir, profile, profile_source, command, &[])
 }
 
-fn ssh_agent_command_with_options(
+pub(super) fn ssh_agent_command_with_options(
     remote_dir: &str,
     profile: &str,
     profile_source: &str,
@@ -380,7 +380,7 @@ fn ssh_agent_command_with_options(
     )
 }
 
-fn ssh_agent_options(cmd: &AgentRunCommand) -> Vec<String> {
+pub(super) fn ssh_agent_options(cmd: &AgentRunCommand) -> Vec<String> {
     let mut options = Vec::new();
     if cmd.remote {
         options.push("--remote".to_owned());

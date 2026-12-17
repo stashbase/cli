@@ -58,6 +58,36 @@ For a remote session:
 stashbase agent run --remote --profile my-profile -- <your-command>
 ```
 
+### Run in a cloud sandbox
+
+From a Git checkout with its own `.git` directory, use a Stashbase API key with
+the **Manage sandboxes** permission and run:
+
+```bash
+stashbase agent run --cloud --cloud-size 2gb --profile my-profile --profile-source global -- claude
+```
+
+Each run creates a cloud sandbox. The CLI copies the checkout with its current branch,
+uncommitted changes, unpushed commits and non-ignored untracked files. A tracked
+repository profile travels with the checkout. The CLI copies a selected global or
+untracked profile to the cloud sandbox's global profile directory and loads it from there.
+Use Stashbase-managed bindings for secrets. Cloud runs reject profiles that set
+`file`, including profiles that use it to override Stashbase-managed secrets.
+Before creating the cloud sandbox, the CLI uses your laptop's credentials to check
+that each bound source secret exists and has a value. The check reads metadata only.
+
+The default size is `2gb` (1 vCPU and 2 GiB of memory). Use `--cloud-size 4gb` for
+2 vCPUs and 4 GiB. The default name combines the repository folder and branch, with
+a numeric suffix if that name is taken. Use `--cloud-name NAME` to choose a name or
+`--cloud-name ""` to leave it unnamed.
+
+Cloud runs use the native agent sandbox. If the profile selects Docker, pass
+`--docker-sandbox=false`. If the profile enables a separate worktree, pass
+`--worktree=false` to run in the copied checkout. Closing the terminal leaves the agent running in tmux.
+Use the printed `stashbase sandboxes connect <ID>` command to return to the session.
+Use `git fetch sandbox` to bring back the agent's commits, or use the printed remote
+name if `sandbox` was already in use.
+
 ### Run on an SSH machine
 
 Use a prepared machine without changing how its agent process is sandboxed:

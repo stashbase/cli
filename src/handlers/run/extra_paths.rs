@@ -168,6 +168,19 @@ pub fn ensure_working_directory_is_not_too_broad(
     Ok(())
 }
 
+/// One warning per missing path, however often the profile is resolved in a run.
+fn warn_missing_once(raw: &str) {
+    static WARNED: once_cell::sync::Lazy<std::sync::Mutex<std::collections::HashSet<String>>> =
+        once_cell::sync::Lazy::new(Default::default);
+    if WARNED
+        .lock()
+        .map(|mut warned| warned.insert(raw.to_owned()))
+        .unwrap_or(false)
+    {
+        eprintln!("Skipping extra path {raw}: it is not in this cloud sandbox.");
+    }
+}
+
 /// Resolves entries relative to `cwd` (the directory the run started in,
 /// never the worktree) and refuses anything too broad or sensitive to hand
 /// the agent: `/`, `$HOME` or an ancestor of it, credential directories,
@@ -194,10 +207,23 @@ pub fn resolve_extra_paths(
             (Some(rest), Some(home)) => home.join(rest),
             _ => PathBuf::from(raw),
         };
-        let path = cwd
-            .join(expanded)
-            .canonicalize()
-            .map_err(|error| format!("workspace extra path '{raw}' cannot be resolved: {error}"))?;
+        let path = match cwd.join(expanded).canonicalize() {
+            Ok(path) => path,
+            // A profile made on a laptop lists the laptop's folders; in a cloud sandbox those
+            // are simply not there. Skipping only takes access away, never grants it.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && crate::handlers::sandboxes::in_cloud_sandbox() =>
+            {
+                warn_missing_once(raw);
+                continue;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "workspace extra path '{raw}' cannot be resolved: {error}"
+                ))
+            }
+        };
         if !path.is_dir() {
             return Err(format!("workspace extra path '{raw}' is not a directory"));
         }

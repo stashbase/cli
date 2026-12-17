@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand, ValueEnum};
 
 use super::deps::AgentHooksCommand;
+use super::sandboxes::SandboxSize;
 
 #[derive(Debug, Args)]
 pub struct AgentCommand {
@@ -321,7 +322,7 @@ pub struct AgentProfilesShowCommand {
 
 #[derive(Debug, Args)]
 #[command(
-    override_usage = "agent run --profile <PROFILE> [--profile-source <auto|global|directory>] -- <COMMAND> [ARGS]..."
+    override_usage = "agent run --profile <PROFILE> [--profile-source <auto|global|directory>] [--cloud [--cloud-size <2gb|4gb>] [--cloud-name <NAME>]] -- <COMMAND> [ARGS]..."
 )]
 pub struct AgentRunCommand {
     /// Trusted agent profile from the Stashbase config file
@@ -348,6 +349,18 @@ pub struct AgentRunCommand {
     #[arg(long)]
     pub remote: bool,
 
+    /// Run in a new cloud sandbox with a copy of the current Git checkout
+    #[arg(long, conflicts_with = "ssh")]
+    pub cloud: bool,
+
+    /// Cloud sandbox size (default: 2gb). Requires `--cloud`.
+    #[arg(long, value_enum, requires = "cloud")]
+    pub cloud_size: Option<SandboxSize>,
+
+    /// Cloud sandbox name (default: repo folder and branch). Pass "" for no name.
+    #[arg(long, requires = "cloud", value_name = "NAME")]
+    pub cloud_name: Option<String>,
+
     /// Run on this SSH host instead of this computer. Native/Docker remain
     /// the sandbox choice on that machine.
     #[arg(long, requires = "remote_dir")]
@@ -366,7 +379,12 @@ pub struct AgentRunCommand {
     /// Override the profile's `[sandbox] backend` for this run only: `true`
     /// forces the Docker backend, `false` forces the native backend.
     /// Omit to use whatever the profile declares.
-    #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     pub docker_sandbox: Option<bool>,
 
     /// Override the profile's `[sandbox] image` for this run only: run this

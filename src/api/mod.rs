@@ -4,6 +4,7 @@ pub mod dependencies;
 pub mod environments;
 pub mod projects;
 pub mod remote_proxy;
+pub mod sandboxes;
 pub mod scans;
 pub mod secrets;
 pub mod virtual_machines;
