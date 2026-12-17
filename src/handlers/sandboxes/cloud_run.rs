@@ -647,13 +647,25 @@ fn check_git_upload(
         fs::symlink_metadata(root.join(objects)).is_ok_and(|info| info.is_dir()),
         "Cloud uploads require a self-contained .git/objects directory."
     );
+    // An alternates file that lists a path borrows objects from another repository on this
+    // computer, which the sandbox won't have. Some tools leave an empty one, which borrows nothing.
+    let alternates = root.join(".git/objects/info/alternates");
+    if fs::symlink_metadata(&alternates).is_ok() {
+        let borrows = fs::read_to_string(&alternates)?
+            .lines()
+            .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'));
+        ensure!(
+            !borrows,
+            "This repository borrows Git objects from another one (.git/objects/info/alternates). \
+             Run git repack -a -d, delete that file, and try again."
+        );
+    }
     for path in files.iter().filter(|path| path.starts_with(".git")) {
         let absolute = root.join(path);
         ensure!(
             path != Path::new(".git/commondir")
                 && (!path.starts_with(objects)
                     || (!fs::symlink_metadata(&absolute)?.is_symlink()
-                        && path != Path::new(".git/objects/info/alternates")
                         && path.extension() != Some(OsStr::new("promisor")))),
             "Cloud uploads require a self-contained Git object store. Found '{}'.",
             path.display()
@@ -921,7 +933,11 @@ mod tests {
             git_output(&temp, &["clone", "--shared", "repo", "shared"])?;
             let shared = temp.join("shared");
             let error = check_git_upload(&shared, &[], &[], &repo_files(&shared)?).unwrap_err();
-            assert!(error.to_string().contains("objects/info/alternates"));
+            assert!(error.to_string().contains("git repack -a -d"));
+
+            // An empty alternates file borrows nothing and is allowed.
+            fs::write(root.join(".git/objects/info/alternates"), "")?;
+            check_git_upload(&root, &[], &[], &repo_files(&root)?)?;
             Ok(())
         })();
         fs::remove_dir_all(&temp)?;
