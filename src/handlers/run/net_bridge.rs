@@ -88,6 +88,21 @@ pub(crate) fn start_host_side(proxy: SocketAddr) -> io::Result<PathBuf> {
     Ok(socket)
 }
 
+/// Inside the namespace: forwards each connection to `listener` to the host socket.
+fn forward_to_socket(listener: TcpListener, socket: PathBuf) {
+    thread::spawn(move || {
+        for connection in listener.incoming() {
+            let Ok(tcp) = connection else { continue };
+            let socket = socket.clone();
+            thread::spawn(move || {
+                if let Ok(unix) = UnixStream::connect(&socket) {
+                    splice(tcp, unix);
+                }
+            });
+        }
+    });
+}
+
 /// The arguments that run `command` behind the bridge, after the launcher's `--`.
 pub(crate) fn bridge_command(
     socket: &Path,
@@ -126,18 +141,7 @@ pub(crate) fn run_bridge() -> ! {
         .unwrap_or_else(|error| fail(format!("invalid proxy address {address}: {error}")));
     let listener = TcpListener::bind(address)
         .unwrap_or_else(|error| fail(format!("cannot listen on {address}: {error}")));
-    let socket = PathBuf::from(socket);
-    thread::spawn(move || {
-        for connection in listener.incoming() {
-            let Ok(tcp) = connection else { continue };
-            let socket = socket.clone();
-            thread::spawn(move || {
-                if let Ok(unix) = UnixStream::connect(&socket) {
-                    splice(tcp, unix);
-                }
-            });
-        }
-    });
+    forward_to_socket(listener, PathBuf::from(socket));
     let status = std::process::Command::new(command)
         .args(rest)
         .status()
@@ -148,4 +152,43 @@ pub(crate) fn run_bridge() -> ! {
             .or_else(|| status.signal().map(|signal| 128 + signal))
             .unwrap_or(1),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    /// A connection to the address the agent sees reaches the proxy and comes back, through
+    /// both halves of the bridge (namespace side, Unix socket, host side).
+    #[test]
+    fn bridge_carries_a_connection_to_the_proxy_and_back() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_address = proxy.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let mut request = [0u8; 4];
+            stream.read_exact(&mut request).unwrap();
+            stream.write_all(b"pong").unwrap();
+        });
+
+        let socket = super::start_host_side(proxy_address).unwrap();
+        let inside = TcpListener::bind("127.0.0.1:0").unwrap();
+        let inside_address = inside.local_addr().unwrap();
+        super::forward_to_socket(inside, socket.clone());
+
+        let mut agent = TcpStream::connect(inside_address).unwrap();
+        agent.write_all(b"ping").unwrap();
+        let mut reply = [0u8; 4];
+        agent.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"pong");
+
+        let dir = socket.parent().unwrap();
+        assert!(dir.is_dir());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
 }

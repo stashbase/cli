@@ -2401,6 +2401,46 @@ mod tests {
         assert!(std::fs::symlink_metadata(&config).unwrap().is_file());
     }
 
+    /// A sandboxed run gets a network namespace of its own and starts the agent behind the
+    /// proxy bridge, never directly.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sandbox_isolates_the_network_and_bridges_the_proxy() {
+        let socket = std::path::Path::new("/run/user/1000/stashbase-net-test/proxy.sock");
+        let proxy: std::net::SocketAddr = "127.0.0.1:4321".parse().unwrap();
+        let (program, args) = super::bubblewrap_command(
+            "claude",
+            &[],
+            &[],
+            std::path::Path::new("/"),
+            Some((socket, proxy)),
+        )
+        .unwrap();
+        assert!(program == "bwrap" || program == "bubblewrap");
+        let separator = args.iter().position(|arg| arg == "--").unwrap();
+        assert!(args[..separator].contains(&"--unshare-net".to_owned()));
+        let launched = &args[separator + 1..];
+        assert_eq!(
+            &launched[1..],
+            [
+                super::super::net_bridge::BRIDGE_ARG,
+                socket.to_str().unwrap(),
+                "127.0.0.1:4321",
+                "--",
+                "claude",
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_filesystem_only_runs_keep_the_network() {
+        let (_, args) =
+            super::bubblewrap_command("sh", &[], &[], std::path::Path::new("/"), None).unwrap();
+        assert!(!args.contains(&"--unshare-net".to_owned()));
+        assert_eq!(&args[args.len() - 2..], ["--", "sh"]);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn bubblewrap_maps_read_and_write_denies_to_mounts() {
