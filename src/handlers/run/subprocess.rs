@@ -923,7 +923,7 @@ fn sandbox_command_with_filesystem_policy(
                 denied_read_paths,
                 denied_write_paths,
                 current_dir,
-                Some((&socket, proxy)),
+                Some((&socket, proxy, allow_network_listeners)),
             )
             .map_err(|error| anyhow::anyhow!(error));
         }
@@ -1365,7 +1365,7 @@ fn bubblewrap_command(
     denied_read_paths: &[String],
     denied_write_paths: &[String],
     current_dir: &Path,
-    network: Option<(&Path, std::net::SocketAddr)>,
+    network: Option<(&Path, std::net::SocketAddr, bool)>,
 ) -> Result<(String, Vec<String>), String> {
     let executable = if command_in_path("bwrap") {
         "bwrap"
@@ -1421,12 +1421,15 @@ fn bubblewrap_command(
         }
         args.extend(["--ro-bind".to_owned(), path.clone(), path]);
     }
-    if let Some((socket, proxy)) = network {
+    if let Some((socket, proxy, allow_unix_sockets)) = network {
         // Only loopback inside; the bridge carries the proxy's address across (see net_bridge).
+        // A PID namespace of its own too: sharing the host's, the agent could reach processes
+        // outside the network namespace (ptrace, /proc/<pid>/mem where ptrace_scope allows).
         args.push("--unshare-net".to_owned());
+        args.push("--unshare-pid".to_owned());
         args.push("--".to_owned());
         args.extend(
-            super::net_bridge::bridge_command(socket, proxy, command)
+            super::net_bridge::bridge_command(socket, proxy, allow_unix_sockets, command)
                 .map_err(|error| format!("cannot start the network sandbox: {error}"))?,
         );
     } else {
@@ -2413,12 +2416,13 @@ mod tests {
             &[],
             &[],
             std::path::Path::new("/"),
-            Some((socket, proxy)),
+            Some((socket, proxy, false)),
         )
         .unwrap();
         assert!(program == "bwrap" || program == "bubblewrap");
         let separator = args.iter().position(|arg| arg == "--").unwrap();
         assert!(args[..separator].contains(&"--unshare-net".to_owned()));
+        assert!(args[..separator].contains(&"--unshare-pid".to_owned()));
         let launched = &args[separator + 1..];
         assert_eq!(
             &launched[1..],
@@ -2430,6 +2434,33 @@ mod tests {
                 "claude",
             ]
         );
+    }
+
+    /// `allow_network_listeners` keeps Unix sockets for the agent, as on macOS.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sandbox_with_listeners_keeps_unix_sockets() {
+        let socket = std::path::Path::new("/tmp/stashbase-net-test/proxy.sock");
+        let proxy: std::net::SocketAddr = "127.0.0.1:4321".parse().unwrap();
+        let flag = super::super::net_bridge::ALLOW_UNIX_SOCKETS_ARG.to_owned();
+        let (_, without) = super::bubblewrap_command(
+            "sh",
+            &[],
+            &[],
+            std::path::Path::new("/"),
+            Some((socket, proxy, false)),
+        )
+        .unwrap();
+        assert!(!without.contains(&flag));
+        let (_, with) = super::bubblewrap_command(
+            "sh",
+            &[],
+            &[],
+            std::path::Path::new("/"),
+            Some((socket, proxy, true)),
+        )
+        .unwrap();
+        assert!(with.contains(&flag));
     }
 
     #[cfg(target_os = "linux")]
