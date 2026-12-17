@@ -102,7 +102,7 @@ pub enum EntityType {
     Ssh(SshCommand),
 
     /// Create and connect to cloud sandboxes for agents
-    #[clap(name = "sandboxes", aliases = &["sandbox", "sb"])]
+    #[clap(name = "sandboxes", aliases = &["sandbox", "sbx"])]
     Sandboxes(crate::cmd::sandboxes::SandboxCommand),
 
     /// Manage and connect to virtual machines
