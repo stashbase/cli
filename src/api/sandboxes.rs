@@ -99,10 +99,10 @@ impl Refused {
 
 fn hint(code: &str) -> Option<&'static str> {
     match code {
-        "sandbox_not_found" => Some("Run `stashbase sandboxes list` to see your cloud sandboxes."),
-        "sandbox_limit_reached" => Some("Delete one with `stashbase sandboxes delete <SANDBOX>`."),
+        "sandbox_not_found" => Some("Run stashbase sandboxes list to see your cloud sandboxes."),
+        "sandbox_limit_reached" => Some("Delete one with stashbase sandboxes delete <SANDBOX>."),
         "sandbox_not_running" | "sandbox_not_paused" => {
-            Some("Check its state with `stashbase sandboxes list`.")
+            Some("Check its state with stashbase sandboxes list.")
         }
         _ => None,
     }
@@ -129,7 +129,7 @@ fn message(code: &str, status: u16) -> &'static str {
         }
         "invalid_request" => "The request was not valid (check the name and repository link).",
         "rate_limited" => "Too many requests; wait a minute and try again.",
-        _ if status == 401 => "The API key was not accepted. Log in again with `stashbase setup`.",
+        _ if status == 401 => "The API key was not accepted. Log in again with stashbase setup.",
         _ if status == 404 => "Cloud sandboxes are not available on this server.",
         _ => "The request failed on the server.",
     }
