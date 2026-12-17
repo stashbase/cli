@@ -139,8 +139,23 @@ fn url(path: &str) -> String {
     format!("{}/v1/sandboxes{}", client::get_api_url(), path)
 }
 
+/// Ctrl+C sets REQUEST_ABORTED: no new request starts, and a pending one stops. Polling loops
+/// send a request every round, so they stop too.
 async fn send<T: serde::de::DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T> {
-    let response = match request.send().await {
+    use crate::api::virtual_machines::aborted;
+    if aborted() {
+        bail!("Cancelled.");
+    }
+    let abort = async {
+        while !aborted() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    let sent = tokio::select! {
+        sent = request.send() => sent,
+        () = abort => bail!("Cancelled."),
+    };
+    let response = match sent {
         Ok(response) => response,
         Err(error) if error.is_timeout() => bail!("The request timed out."),
         Err(_) => bail!("Could not reach Stashbase. Check your connection."),
