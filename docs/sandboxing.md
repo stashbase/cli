@@ -44,7 +44,11 @@ A network namespace doesn't cover Unix sockets bound to a path or the host's pro
 - start the agent behind a seccomp filter that refuses to create Unix sockets (`socket(AF_UNIX, …)` fails with `EACCES`), like Seatbelt's Unix-socket rules on macOS. `socketpair()` still works for ordinary IPC. Docker, D-Bus, ssh-agent and gpg-agent (commit signing) are unavailable to the agent. The filter also refuses `io_uring`, whose socket operations it can't see, and syscalls made through another ABI (32-bit). It needs an x86-64 or arm64 CPU: elsewhere the run fails closed.
 - run the agent in a PID namespace of its own, so it can't see, signal or attach to host processes.
 
-`allow_network_listeners = true` leaves Unix sockets to the agent, as it does on macOS, for test runners that need them. On Linux that includes every Unix socket the user can reach, `docker.sock` too, so only set it for agents you'd trust with those.
+`allow_network_listeners = true` is for test runners and dev servers the agent starts itself, and does different things per platform:
+- **macOS**: the agent may bind listeners and connect to localhost, and use Unix sockets in temporary directories (`/tmp`, `/private/var/folders`, `/private/var/tmp`).
+- **Linux**: nothing to loosen. Listeners already work inside the agent's network namespace, and `socketpair()` IPC works. Unix sockets bound to a path stay blocked: seccomp can't tell one socket path from another, so any opening would include `docker.sock`. `agent validate` and `agent run` print a note when a native profile sets the flag on Linux.
+
+There is no setting that gives a native run Docker (or another host daemon's socket): access to `docker.sock` is a way around the sandbox in itself. When the agent needs Unix sockets (a test runner's own socket server, say), use the [Docker backend](#docker-backend): inside its container nothing filters them, and the host's daemons aren't there to reach.
 
 The network boundary fails closed: when bubblewrap isn't installed or can't create a network namespace (common inside an unprivileged container, or when user namespaces are disabled by `kernel.unprivileged_userns_clone=0` or an AppArmor policy), the run stops with an error and doesn't start the agent without it. A `systemd-run --user` scope isn't used for this: it accepts `IPAddressDeny=` but doesn't enforce it without root.
 
