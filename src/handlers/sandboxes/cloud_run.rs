@@ -444,6 +444,32 @@ fn cloud_git_config(root: &Path) -> Result<Vec<u8>> {
             .replace('\u{8}', "\\b");
         config.push_str(&format!("\t{variable} = \"{value}\"\n"));
     }
+    // The author identity, wherever it is set (usually ~/.gitconfig), so the agent's commits are
+    // the user's. Nothing else comes from the global config: it can hold credentials and helpers.
+    let mut identity = String::new();
+    for variable in ["name", "email"] {
+        let Ok(output) = Command::new("git")
+            .current_dir(root)
+            .args(["config", "--get", &format!("user.{variable}")])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .output()
+        else {
+            continue;
+        };
+        let value = String::from_utf8_lossy(&output.stdout);
+        let value = value.trim();
+        if !output.status.success() || value.is_empty() || value.contains(['\n', '\r']) {
+            continue;
+        }
+        let value = value.replace('\\', "\\\\").replace('"', "\\\"");
+        identity.push_str(&format!("\t{variable} = \"{value}\"\n"));
+    }
+    if !identity.is_empty() {
+        config.push_str("[user]\n");
+        config.push_str(&identity);
+    }
     Ok(config.into_bytes())
 }
 
