@@ -51,6 +51,19 @@ pub(crate) async fn handle_cloud_agent_run(
         eprintln!("{}", InputValidationError::CloudRun(e));
         Ok(Exit::failed(crate::telemetry::event::ErrorKind::Validation))
     };
+    // Checked here, before a sandbox is created; the run inside it would refuse only later.
+    if cmd.command.is_empty() {
+        if !silent {
+            eprintln!();
+        }
+        eprintln!(
+            "{}",
+            InputValidationError::Run(
+                crate::models::validation::RunInputValidationError::NoCmdProvided
+            )
+        );
+        return Ok(Exit::failed(crate::telemetry::event::ErrorKind::Validation));
+    }
     if cmd.docker_sandbox == Some(true)
         || cmd.docker_image.is_some()
         || cmd.docker_dockerfile.is_some()
