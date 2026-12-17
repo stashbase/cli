@@ -21,7 +21,6 @@ pub enum InputValidationError {
     PushPullEnvironment(PushPullInputValidationError),
     Webhook(WebhookInputValidationError),
     Scan(ScanInputValidationError),
-    VirtualMachine(VirtualMachineInputValidationError),
     CloudRun(CloudRunInputValidationError),
 }
 
@@ -31,11 +30,6 @@ pub enum CloudRunInputValidationError {
     Submodules,
     DockerSandbox,
     PolicyFile,
-}
-
-#[derive(Debug, Serialize)]
-pub enum VirtualMachineInputValidationError {
-    InvalidId,
 }
 
 #[derive(Debug, Serialize)]
@@ -361,18 +355,6 @@ impl fmt::Display for RunInputValidationError {
     }
 }
 
-impl fmt::Display for VirtualMachineInputValidationError {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let (msg, hint) = self.message_and_hint();
-        writeln!(f, "  Message: {msg}")?;
-        if let Some(hint) = hint {
-            write!(f, "  Hint: {hint}")
-        } else {
-            Ok(())
-        }
-    }
-}
-
 impl fmt::Display for AgentSessionInputValidationError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let (msg, hint) = self.message_and_hint();
@@ -443,7 +425,6 @@ impl fmt::Display for InputValidationError {
             InputValidationError::AgentSession(inner) => write!(f, "{}", inner),
             InputValidationError::YamlConfigFile(inner) => write!(f, "{}", inner),
             InputValidationError::Scan(inner) => write!(f, "{}", inner),
-            InputValidationError::VirtualMachine(inner) => write!(f, "{}", inner),
             InputValidationError::CloudRun(inner) => write!(f, "{}", inner),
             InputValidationError::MissingApiKey => {
                 writeln!(
@@ -1059,17 +1040,6 @@ impl RunInputValidationError {
     }
 }
 
-impl VirtualMachineInputValidationError {
-    pub fn message_and_hint(&self) -> (&'static str, Option<&'static str>) {
-        match self {
-            VirtualMachineInputValidationError::InvalidId => (
-                "Invalid virtual machine ID.",
-                Some("ID must start with the prefix 'vm_' followed by 22 alphanumeric characters. List machines with `stashbase vms list`."),
-            ),
-        }
-    }
-}
-
 impl CloudRunInputValidationError {
     pub fn message_and_hint(&self) -> (&'static str, Option<&'static str>) {
         match self {
@@ -1281,10 +1251,6 @@ impl InputValidationError {
                 MessageHint { message: m, hint: h, secrets: vec![] }
             }
             InputValidationError::AgentSession(inner) => {
-                let (m, h) = inner.message_and_hint();
-                MessageHint { message: m, hint: h, secrets: vec![] }
-            }
-            InputValidationError::VirtualMachine(inner) => {
                 let (m, h) = inner.message_and_hint();
                 MessageHint { message: m, hint: h, secrets: vec![] }
             }

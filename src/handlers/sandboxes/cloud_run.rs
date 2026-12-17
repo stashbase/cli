@@ -253,7 +253,7 @@ pub(crate) async fn handle_cloud_agent_run(
         };
 
         // Ctrl+C during startup: stop before copying the checkout or starting the agent.
-        ensure!(!crate::api::virtual_machines::aborted(), "Cancelled.");
+        ensure!(!sandboxes::aborted(), "Cancelled.");
         upload_repo(|script| ssh("-T", script), &remote_repo, &root, files, silent)?;
         ssh("-T", &format!("cat > {}/.git/config", shell_quote(&remote_repo)))
             .stdin_bytes(git_config)

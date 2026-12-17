@@ -7,6 +7,5 @@ pub mod remote_proxy;
 pub mod sandboxes;
 pub mod scans;
 pub mod secrets;
-pub mod virtual_machines;
 pub mod webhooks;
 pub mod workspace;

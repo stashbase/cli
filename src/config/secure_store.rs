@@ -30,8 +30,8 @@ pub enum KeyStorage {
 pub fn report_storage(storage: &KeyStorage) {
     #[cfg(unix)]
     if let KeyStorage::File(path) = storage {
-        // On a Stashbase virtual machine, agents run as this same user and can read the file.
-        if std::path::Path::new("/etc/stashbase-vm").exists() {
+        // On a Stashbase cloud sandbox, agents run as this same user and can read the file.
+        if crate::handlers::sandboxes::in_cloud_sandbox() {
             eprintln!(
                 "{} The API key was stored in {}. On this machine, agents run as your user and can read it: use a read-only or narrowly scoped key, or let agents use secrets through the Agent Proxy.",
                 "Note:".yellow_if_tty_stderr(),
