@@ -16,7 +16,8 @@
 //! act outside the namespace, so the bridge starts the agent behind a seccomp filter that
 //! refuses `socket(AF_UNIX, ..)` (and `io_uring_setup`, whose socket operations seccomp can't
 //! see), like Seatbelt's Unix-socket rules on macOS. `socketpair` stays allowed for ordinary
-//! IPC. A profile with `allow_network_listeners` keeps Unix sockets, as it does on macOS.
+//! IPC. The filter has no opt-out, `allow_network_listeners` included: seccomp can't tell one
+//! socket path from another, and any opening would include docker.sock.
 
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -28,9 +29,6 @@ use std::thread;
 
 /// First argument that starts this binary as the bridge inside the namespace.
 pub(crate) const BRIDGE_ARG: &str = "__stashbase-net-bridge";
-
-/// Bridge option that leaves Unix sockets to the agent (`allow_network_listeners`).
-pub(crate) const ALLOW_UNIX_SOCKETS_ARG: &str = "--allow-unix-sockets";
 
 /// Socket directories this process made, removed when it exits.
 static SOCKET_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -117,21 +115,17 @@ fn forward_to_socket(listener: TcpListener, socket: PathBuf) {
 pub(crate) fn bridge_command(
     socket: &Path,
     proxy: SocketAddr,
-    allow_unix_sockets: bool,
     command: &str,
 ) -> io::Result<Vec<String>> {
     let exe = std::env::current_exe()?;
-    let mut args = vec![
+    Ok(vec![
         exe.to_string_lossy().into_owned(),
         BRIDGE_ARG.to_owned(),
         socket.to_string_lossy().into_owned(),
         proxy.to_string(),
-    ];
-    if allow_unix_sockets {
-        args.push(ALLOW_UNIX_SOCKETS_ARG.to_owned());
-    }
-    args.extend(["--".to_owned(), command.to_owned()]);
-    Ok(args)
+        "--".to_owned(),
+        command.to_owned(),
+    ])
 }
 
 /// Classic BPF and seccomp constants (linux/filter.h, linux/seccomp.h).
@@ -211,7 +205,7 @@ fn install_filter(filter: &[libc::sock_filter]) -> io::Result<()> {
 pub(crate) fn run_bridge() -> ! {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 
-    let mut args: Vec<String> = std::env::args().skip(2).collect();
+    let args: Vec<String> = std::env::args().skip(2).collect();
     let fail = |message: String| -> ! {
         eprintln!("stashbase: network sandbox: {message}");
         std::process::exit(125);
@@ -225,13 +219,9 @@ pub(crate) fn run_bridge() -> ! {
             io::Error::last_os_error()
         ));
     }
-    let allow_unix_sockets = args.get(2).is_some_and(|arg| arg == ALLOW_UNIX_SOCKETS_ARG);
-    if allow_unix_sockets {
-        args.remove(2);
-    }
     let [socket, address, separator, command, rest @ ..] = args.as_slice() else {
         fail(format!(
-            "usage: {BRIDGE_ARG} <socket> <address> [{ALLOW_UNIX_SOCKETS_ARG}] -- <command> [args]"
+            "usage: {BRIDGE_ARG} <socket> <address> -- <command> [args]"
         ));
     };
     if separator != "--" {
@@ -245,14 +235,12 @@ pub(crate) fn run_bridge() -> ! {
     forward_to_socket(listener, PathBuf::from(socket));
     let mut agent = std::process::Command::new(command);
     agent.args(rest);
-    if !allow_unix_sockets {
-        let filter = unix_socket_filter();
-        if filter.is_empty() {
-            fail("blocking Unix sockets is not supported on this CPU architecture; use the Docker sandbox backend".to_owned());
-        }
-        // SAFETY: the hook only makes prctl syscalls on memory allocated before the fork.
-        unsafe { agent.pre_exec(move || install_filter(&filter)) };
+    let filter = unix_socket_filter();
+    if filter.is_empty() {
+        fail("blocking Unix sockets is not supported on this CPU architecture; use the Docker sandbox backend".to_owned());
     }
+    // SAFETY: the hook only makes prctl syscalls on memory allocated before the fork.
+    unsafe { agent.pre_exec(move || install_filter(&filter)) };
     let status = agent
         .status()
         .unwrap_or_else(|error| fail(format!("cannot start {command}: {error}")));

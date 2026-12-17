@@ -26,7 +26,7 @@ egress_hosts = []
 # allow_hooks = ["dependency_check", "secret_scan"]
 
 # Optional: allow local test servers and Unix-socket IPC (macOS only).
-# Linux keeps loopback available for the embedded proxy; this setting has no effect there.
+# Linux runs already allow local listeners; Unix sockets stay blocked there.
 # allow_network_listeners = true
 
 # Optional: protect sensitive files from agent reads and writes.

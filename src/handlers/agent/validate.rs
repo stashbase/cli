@@ -247,8 +247,24 @@ fn validate_local_files(profile: &AgentProfile) -> Vec<Check> {
     checks
 }
 
+/// What `allow_network_listeners` can't give a native run on Linux, shown by `agent validate`
+/// and `agent run`: the Unix-socket filter has no opt-out (see `run::net_bridge`).
+pub(crate) const LINUX_UNIX_SOCKET_NOTE: &str =
+    "Unix sockets stay blocked on Linux; use the Docker sandbox backend if the agent needs them.";
+
+/// `LINUX_UNIX_SOCKET_NOTE` when it applies to `profile` on this machine.
+pub(crate) fn linux_unix_socket_note(profile: &AgentProfile) -> Option<&'static str> {
+    (cfg!(target_os = "linux")
+        && profile.allow_network_listeners
+        && profile.sandbox.backend == crate::models::agent::SandboxBackend::Native)
+        .then_some(LINUX_UNIX_SOCKET_NOTE)
+}
+
 fn validate_runtime_requirements(profile: &AgentProfile) -> Vec<Check> {
     let mut checks = Vec::new();
+    if let Some(note) = linux_unix_socket_note(profile) {
+        checks.push(warn("Network listeners", note.to_owned()));
+    }
 
     // A Docker-backend profile never touches the native
     // Seatbelt/systemd-run/bubblewrap mechanisms the checks below test —
@@ -1626,6 +1642,30 @@ mod tests {
             checks.iter().all(|check| check.status != Status::Fail),
             confinable
         );
+    }
+
+    /// On Linux, a native profile with `allow_network_listeners` is told Unix sockets stay
+    /// blocked; a Docker-backend profile (and every profile elsewhere) isn't.
+    #[test]
+    fn listeners_get_the_unix_socket_note_only_for_native_linux_runs() {
+        let mut profile: AgentProfile = toml::from_str("allow_network_listeners = true").unwrap();
+        let note = |profile: &AgentProfile| {
+            validate_runtime_requirements(profile)
+                .into_iter()
+                .find(|check| check.name == "Network listeners")
+        };
+        if cfg!(target_os = "linux") {
+            let check = note(&profile).expect("note for a native Linux profile");
+            assert!(check.status == Status::Warn);
+            assert_eq!(check.message, LINUX_UNIX_SOCKET_NOTE);
+        } else {
+            assert!(note(&profile).is_none());
+        }
+        profile.sandbox.backend = crate::models::agent::SandboxBackend::Docker;
+        assert!(note(&profile).is_none());
+        profile.sandbox.backend = crate::models::agent::SandboxBackend::Native;
+        profile.allow_network_listeners = false;
+        assert!(note(&profile).is_none());
     }
 
     #[test]

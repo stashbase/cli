@@ -923,7 +923,7 @@ fn sandbox_command_with_filesystem_policy(
                 denied_read_paths,
                 denied_write_paths,
                 current_dir,
-                Some((&socket, proxy, allow_network_listeners)),
+                Some((&socket, proxy)),
             )
             .map_err(|error| anyhow::anyhow!(error));
         }
@@ -1365,7 +1365,7 @@ fn bubblewrap_command(
     denied_read_paths: &[String],
     denied_write_paths: &[String],
     current_dir: &Path,
-    network: Option<(&Path, std::net::SocketAddr, bool)>,
+    network: Option<(&Path, std::net::SocketAddr)>,
 ) -> Result<(String, Vec<String>), String> {
     let executable = if command_in_path("bwrap") {
         "bwrap"
@@ -1421,7 +1421,7 @@ fn bubblewrap_command(
         }
         args.extend(["--ro-bind".to_owned(), path.clone(), path]);
     }
-    if let Some((socket, proxy, allow_unix_sockets)) = network {
+    if let Some((socket, proxy)) = network {
         // Only loopback inside; the bridge carries the proxy's address across (see net_bridge).
         // A PID namespace of its own too: sharing the host's, the agent could reach processes
         // outside the network namespace (ptrace, /proc/<pid>/mem where ptrace_scope allows).
@@ -1429,7 +1429,7 @@ fn bubblewrap_command(
         args.push("--unshare-pid".to_owned());
         args.push("--".to_owned());
         args.extend(
-            super::net_bridge::bridge_command(socket, proxy, allow_unix_sockets, command)
+            super::net_bridge::bridge_command(socket, proxy, command)
                 .map_err(|error| format!("cannot start the network sandbox: {error}"))?,
         );
     } else {
@@ -2416,7 +2416,7 @@ mod tests {
             &[],
             &[],
             std::path::Path::new("/"),
-            Some((socket, proxy, false)),
+            Some((socket, proxy)),
         )
         .unwrap();
         assert!(program == "bwrap" || program == "bubblewrap");
@@ -2436,31 +2436,35 @@ mod tests {
         );
     }
 
-    /// `allow_network_listeners` keeps Unix sockets for the agent, as on macOS.
+    /// `allow_network_listeners` doesn't lift the Unix-socket filter on Linux: the agent is
+    /// started behind the bridge with no opt-out, the same as without the flag.
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_sandbox_with_listeners_keeps_unix_sockets() {
-        let socket = std::path::Path::new("/tmp/stashbase-net-test/proxy.sock");
-        let proxy: std::net::SocketAddr = "127.0.0.1:4321".parse().unwrap();
-        let flag = super::super::net_bridge::ALLOW_UNIX_SOCKETS_ARG.to_owned();
-        let (_, without) = super::bubblewrap_command(
+    fn linux_sandbox_with_listeners_keeps_the_unix_socket_filter() {
+        if super::bubblewrap_network_error().is_some() {
+            eprintln!("skipping: bubblewrap can't create a network namespace here");
+            return;
+        }
+        let env_vars =
+            HashMap::from([("HTTPS_PROXY".to_owned(), "http://127.0.0.1:4321".to_owned())]);
+        let (_, args) = super::sandbox_command_with_filesystem_policy(
             "sh",
+            true,
+            true,
+            &env_vars,
             &[],
             &[],
+            super::CodexSandboxBoundary::FullAccess,
             std::path::Path::new("/"),
-            Some((socket, proxy, false)),
+            &[],
         )
         .unwrap();
-        assert!(!without.contains(&flag));
-        let (_, with) = super::bubblewrap_command(
-            "sh",
-            &[],
-            &[],
-            std::path::Path::new("/"),
-            Some((socket, proxy, true)),
-        )
-        .unwrap();
-        assert!(with.contains(&flag));
+        let separator = args.iter().position(|arg| arg == "--").unwrap();
+        let launched = &args[separator + 1..];
+        assert_eq!(launched.len(), 6, "{launched:?}");
+        assert_eq!(launched[1], super::super::net_bridge::BRIDGE_ARG);
+        assert_eq!(launched[3], "127.0.0.1:4321");
+        assert_eq!(&launched[4..], ["--", "sh"]);
     }
 
     #[cfg(target_os = "linux")]
