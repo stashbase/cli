@@ -842,6 +842,7 @@ fn sandbox_command_with_filesystem_policy(
                         denied_read_paths,
                         denied_write_paths,
                         current_dir,
+                        None,
                     )
                     .map_err(|error| anyhow::anyhow!(error));
                 }
@@ -909,26 +910,22 @@ fn sandbox_command_with_filesystem_policy(
     #[cfg(target_os = "linux")]
     {
         if sandbox {
-            if let Some(error) = systemd_network_enforcement_error() {
+            // bubblewrap holds the network boundary (a namespace with only loopback, the proxy
+            // bridged in) and the filesystem rules in the same command.
+            if let Some(error) = bubblewrap_network_error() {
                 anyhow::bail!(error);
             }
-            // The network boundary needs systemd. When its scopes reject filesystem properties
-            // (`Unknown assignment: InaccessiblePaths=`), bubblewrap applies the filesystem rules
-            // inside the scope: the scope's IP rules cover every process in it, bubblewrap too.
-            if (!denied_read_paths.is_empty() || !denied_write_paths.is_empty())
-                && systemd_filesystem_enforcement_error().is_some()
-            {
-                if let Some(error) = bubblewrap_enforcement_error() {
-                    anyhow::bail!(error);
-                }
-                return systemd_with_bubblewrap_command(
-                    command,
-                    denied_read_paths,
-                    denied_write_paths,
-                    current_dir,
-                )
-                .map_err(|error| anyhow::anyhow!(error));
-            }
+            let proxy = linux_proxy_address(env_vars)?;
+            let socket = super::net_bridge::start_host_side(proxy)
+                .map_err(|error| anyhow::anyhow!("cannot start the network sandbox: {error}"))?;
+            return bubblewrap_command(
+                command,
+                denied_read_paths,
+                denied_write_paths,
+                current_dir,
+                Some((&socket, proxy, allow_network_listeners)),
+            )
+            .map_err(|error| anyhow::anyhow!(error));
         }
         if !sandbox
             && (!denied_read_paths.is_empty() || !denied_write_paths.is_empty())
@@ -937,20 +934,20 @@ fn sandbox_command_with_filesystem_policy(
             if let Some(error) = bubblewrap_enforcement_error() {
                 anyhow::bail!(error);
             }
-            return bubblewrap_command(command, denied_read_paths, denied_write_paths, current_dir)
-                .map_err(|error| anyhow::anyhow!(error));
+            return bubblewrap_command(
+                command,
+                denied_read_paths,
+                denied_write_paths,
+                current_dir,
+                None,
+            )
+            .map_err(|error| anyhow::anyhow!(error));
         }
         if !sandbox && denied_read_paths.is_empty() && denied_write_paths.is_empty() {
             return Ok((command.to_owned(), Vec::new()));
         }
-        return systemd_command(
-            command,
-            sandbox,
-            denied_read_paths,
-            denied_write_paths,
-            current_dir,
-        )
-        .map_err(|error| anyhow::anyhow!(error));
+        return systemd_command(command, denied_read_paths, denied_write_paths, current_dir)
+            .map_err(|error| anyhow::anyhow!(error));
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -1215,10 +1212,8 @@ pub(crate) fn network_enforcement_error() -> Option<String> {
         if let Some(error) = wsl_interop_error() {
             return Some(error);
         }
-        if let Some(error) = systemd_network_enforcement_error() {
-            return Some(format!(
-                "network containment requires a working `systemd-run --user`: {error}"
-            ));
+        if let Some(error) = bubblewrap_network_error() {
+            return Some(error);
         }
         return None;
     }
@@ -1262,6 +1257,62 @@ pub(crate) fn filesystem_backend_for_policy(
         "none (no filesystem deny rules)".to_owned()
     } else {
         filesystem_backend()
+    }
+}
+
+/// The proxy's address from the run's `HTTPS_PROXY` (`http://127.0.0.1:<port>`).
+#[cfg(target_os = "linux")]
+fn linux_proxy_address(env_vars: &HashMap<String, String>) -> Result<std::net::SocketAddr> {
+    env_vars
+        .get("HTTPS_PROXY")
+        .and_then(|url| url.strip_prefix("http://"))
+        .map(|address| address.trim_end_matches('/'))
+        .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
+        .filter(|address| address.ip().is_loopback())
+        .ok_or_else(|| anyhow::anyhow!("--sandbox requires a loopback HTTPS_PROXY"))
+}
+
+/// Checks that bubblewrap can give a command a network namespace of its own. Run in one, a
+/// command has only loopback, so this is the boundary itself, not just a sign of support.
+#[cfg(target_os = "linux")]
+fn bubblewrap_network_error() -> Option<String> {
+    const HINT: &str =
+        "install bubblewrap (package `bubblewrap`) or use the Docker sandbox backend";
+    let executable = if command_in_path("bwrap") {
+        "bwrap"
+    } else if command_in_path("bubblewrap") {
+        "bubblewrap"
+    } else {
+        return Some(format!("network containment needs bubblewrap: {HINT}"));
+    };
+    let probe = std::process::Command::new(executable)
+        .args([
+            "--die-with-parent",
+            "--unshare-net",
+            "--ro-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--dev-bind",
+            "/dev",
+            "/dev",
+            "--",
+            "/bin/true",
+        ])
+        .output();
+    match probe {
+        Ok(output) if output.status.success() => None,
+        Ok(output) => {
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            Some(format!(
+                "network containment cannot run here: bubblewrap could not create a network namespace{}; {HINT}",
+                if detail.is_empty() { String::new() } else { format!(" ({detail})") }
+            ))
+        }
+        Err(error) => Some(format!(
+            "network containment cannot run here: bubblewrap could not be probed ({error}); {HINT}"
+        )),
     }
 }
 
@@ -1314,6 +1365,7 @@ fn bubblewrap_command(
     denied_read_paths: &[String],
     denied_write_paths: &[String],
     current_dir: &Path,
+    network: Option<(&Path, std::net::SocketAddr, bool)>,
 ) -> Result<(String, Vec<String>), String> {
     let executable = if command_in_path("bwrap") {
         "bwrap"
@@ -1369,33 +1421,37 @@ fn bubblewrap_command(
         }
         args.extend(["--ro-bind".to_owned(), path.clone(), path]);
     }
-    args.extend(["--".to_owned(), command.to_owned()]);
+    if let Some((socket, proxy, allow_unix_sockets)) = network {
+        // Only loopback inside; the bridge carries the proxy's address across (see net_bridge).
+        // A PID namespace of its own too: sharing the host's, the agent could reach processes
+        // outside the network namespace (ptrace, /proc/<pid>/mem where ptrace_scope allows).
+        args.push("--unshare-net".to_owned());
+        args.push("--unshare-pid".to_owned());
+        args.push("--".to_owned());
+        args.extend(
+            super::net_bridge::bridge_command(socket, proxy, allow_unix_sockets, command)
+                .map_err(|error| format!("cannot start the network sandbox: {error}"))?,
+        );
+    } else {
+        args.extend(["--".to_owned(), command.to_owned()]);
+    }
     Ok((executable.to_owned(), args))
 }
 
 #[cfg(target_os = "linux")]
 fn systemd_command(
     command: &str,
-    sandbox: bool,
     denied_read_paths: &[String],
     denied_write_paths: &[String],
     current_dir: &Path,
 ) -> Result<(String, Vec<String>), String> {
-    // systemd applies these cgroup IP rules only to the child command. The
-    // parent-owned proxy remains outside the scope and can forward approved
-    // requests to the internet, while the child can reach only 127.0.0.1.
+    // Filesystem rules only. Never the network boundary: a user scope accepts `IPAddressDeny=`
+    // but doesn't enforce it (the cgroup BPF filter needs root), see net_bridge.
     let mut args = vec![
         "--user".to_owned(),
         "--scope".to_owned(),
         "--quiet".to_owned(),
     ];
-    if sandbox {
-        args.extend([
-            "--property=IPAddressDeny=any".to_owned(),
-            "--property=IPAddressAllow=127.0.0.1".to_owned(),
-            "--property=IPAddressAllow=::1".to_owned(),
-        ]);
-    }
     for path in super::fs_rules::expand_policy_entries(denied_read_paths, current_dir, None)? {
         // `-` makes systemd ignore a missing path instead of failing the run.
         args.push(format!("--property=InaccessiblePaths=-{path}"));
@@ -1408,35 +1464,12 @@ fn systemd_command(
     Ok(("systemd-run".to_owned(), args))
 }
 
-/// A sandboxed run where systemd holds the network boundary and bubblewrap, started inside
-/// the same scope, holds the filesystem rules: `systemd-run … -- bwrap … -- <command>`.
-#[cfg(target_os = "linux")]
-fn systemd_with_bubblewrap_command(
-    command: &str,
-    denied_read_paths: &[String],
-    denied_write_paths: &[String],
-    current_dir: &Path,
-) -> Result<(String, Vec<String>), String> {
-    let (bubblewrap, bubblewrap_args) =
-        bubblewrap_command(command, denied_read_paths, denied_write_paths, current_dir)?;
-    let (systemd_run, mut args) = systemd_command(&bubblewrap, true, &[], &[], current_dir)?;
-    args.extend(bubblewrap_args);
-    Ok((systemd_run, args))
-}
-
 #[cfg(target_os = "linux")]
 fn systemd_filesystem_enforcement_error() -> Option<String> {
     // The probe has to use a filesystem property too. A scope unit may accept none of them
     // (`Unknown assignment: InaccessiblePaths=`), so without one this reports "available" on a
     // machine where the real run then fails, and bubblewrap is never tried.
     systemd_scope_probe_error("--property=InaccessiblePaths=-/nonexistent-stashbase-probe")
-}
-
-/// Checks that a user scope accepts the IP rules of the network boundary, separately from
-/// the filesystem properties: a host can enforce one without the other.
-#[cfg(target_os = "linux")]
-fn systemd_network_enforcement_error() -> Option<String> {
-    systemd_scope_probe_error("--property=IPAddressDeny=any")
 }
 
 #[cfg(target_os = "linux")]
@@ -2371,42 +2404,72 @@ mod tests {
         assert!(std::fs::symlink_metadata(&config).unwrap().is_file());
     }
 
+    /// A sandboxed run gets a network namespace of its own and starts the agent behind the
+    /// proxy bridge, never directly.
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_sandbox_uses_systemd_cgroup_network_rules() {
-        let (program, args) =
-            super::systemd_command("curl", true, &[], &[], std::path::Path::new("/")).unwrap();
-        assert_eq!(program, "systemd-run");
-        assert!(args.contains(&"--property=IPAddressDeny=any".to_owned()));
-        assert!(args.contains(&"--property=IPAddressAllow=127.0.0.1".to_owned()));
-        assert_eq!(args.last(), Some(&"curl".to_owned()));
-    }
-
-    /// Scopes that reject filesystem properties: systemd keeps the network rules and runs
-    /// bubblewrap, which applies the filesystem rules and then runs the command.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_sandbox_nests_bubblewrap_in_the_systemd_scope() {
-        let denied = std::env::temp_dir().to_string_lossy().into_owned();
-        let (program, args) = super::systemd_with_bubblewrap_command(
+    fn linux_sandbox_isolates_the_network_and_bridges_the_proxy() {
+        let socket = std::path::Path::new("/run/user/1000/stashbase-net-test/proxy.sock");
+        let proxy: std::net::SocketAddr = "127.0.0.1:4321".parse().unwrap();
+        let (program, args) = super::bubblewrap_command(
             "claude",
-            &[denied.clone()],
+            &[],
             &[],
             std::path::Path::new("/"),
+            Some((socket, proxy, false)),
         )
         .unwrap();
-        assert_eq!(program, "systemd-run");
-        assert!(args.contains(&"--property=IPAddressDeny=any".to_owned()));
-        assert!(!args
-            .iter()
-            .any(|arg| arg.starts_with("--property=InaccessiblePaths")));
+        assert!(program == "bwrap" || program == "bubblewrap");
         let separator = args.iter().position(|arg| arg == "--").unwrap();
-        assert!(["bwrap", "bubblewrap"].contains(&args[separator + 1].as_str()));
-        let bubblewrap = &args[separator + 1..];
-        assert!(bubblewrap
-            .windows(2)
-            .any(|pair| pair == ["--tmpfs", denied.as_str()]));
-        assert_eq!(&bubblewrap[bubblewrap.len() - 2..], ["--", "claude"]);
+        assert!(args[..separator].contains(&"--unshare-net".to_owned()));
+        assert!(args[..separator].contains(&"--unshare-pid".to_owned()));
+        let launched = &args[separator + 1..];
+        assert_eq!(
+            &launched[1..],
+            [
+                super::super::net_bridge::BRIDGE_ARG,
+                socket.to_str().unwrap(),
+                "127.0.0.1:4321",
+                "--",
+                "claude",
+            ]
+        );
+    }
+
+    /// `allow_network_listeners` keeps Unix sockets for the agent, as on macOS.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sandbox_with_listeners_keeps_unix_sockets() {
+        let socket = std::path::Path::new("/tmp/stashbase-net-test/proxy.sock");
+        let proxy: std::net::SocketAddr = "127.0.0.1:4321".parse().unwrap();
+        let flag = super::super::net_bridge::ALLOW_UNIX_SOCKETS_ARG.to_owned();
+        let (_, without) = super::bubblewrap_command(
+            "sh",
+            &[],
+            &[],
+            std::path::Path::new("/"),
+            Some((socket, proxy, false)),
+        )
+        .unwrap();
+        assert!(!without.contains(&flag));
+        let (_, with) = super::bubblewrap_command(
+            "sh",
+            &[],
+            &[],
+            std::path::Path::new("/"),
+            Some((socket, proxy, true)),
+        )
+        .unwrap();
+        assert!(with.contains(&flag));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_filesystem_only_runs_keep_the_network() {
+        let (_, args) =
+            super::bubblewrap_command("sh", &[], &[], std::path::Path::new("/"), None).unwrap();
+        assert!(!args.contains(&"--unshare-net".to_owned()));
+        assert_eq!(&args[args.len() - 2..], ["--", "sh"]);
     }
 
     #[cfg(target_os = "linux")]
@@ -2427,6 +2490,7 @@ mod tests {
             &[private_dir.clone(), private_file.clone()],
             &[readonly_dir, readonly_file.clone()],
             &root,
+            None,
         )
         .unwrap();
         assert!(program == "bwrap" || program == "bubblewrap");
@@ -2480,6 +2544,7 @@ mod tests {
             &[],
             &[present.clone(), missing.clone(), ".git".to_owned()],
             &root,
+            None,
         )
         .unwrap();
         assert!(args.windows(3).any(|window| {
@@ -2507,13 +2572,13 @@ mod tests {
         let env_local = root.join("sub/.env.local").to_string_lossy().into_owned();
 
         let (_, systemd) =
-            super::systemd_command("sh", false, &["**/.env*".to_owned()], &[], &root).unwrap();
+            super::systemd_command("sh", &["**/.env*".to_owned()], &[], &root).unwrap();
         assert!(systemd.contains(&format!("--property=InaccessiblePaths=-{env}")));
         assert!(systemd.contains(&format!("--property=InaccessiblePaths=-{env_local}")));
         assert!(!systemd.iter().any(|arg| arg.contains("readme")));
 
         let (_, bwrap) =
-            super::bubblewrap_command("sh", &[], &["**/.env*".to_owned()], &root).unwrap();
+            super::bubblewrap_command("sh", &[], &["**/.env*".to_owned()], &root, None).unwrap();
         for path in [&env, &env_local] {
             assert!(bwrap.windows(3).any(|window| {
                 window

@@ -4,6 +4,8 @@ pub mod extra_paths;
 pub mod format;
 pub mod fs_rules;
 pub mod mcp_stdio;
+#[cfg(target_os = "linux")]
+pub mod net_bridge;
 pub mod proxy;
 pub mod redact;
 #[cfg(target_os = "linux")]

@@ -328,9 +328,11 @@ mod tests {
         // Every exit reachable from a tracked command must go through
         // `Exit::terminate` so its outcome is reported. Allowed: `terminate`
         // itself, this file (the check below names the string), main.rs (a
-        // forced exit on a second Ctrl-C) and the untracked `scans` commands.
+        // forced exit on a second Ctrl-C), the untracked `scans` commands and the
+        // network bridge (a helper process that exits with the agent's status).
         const ALLOWED: &[&str] = &[
             "src/exit.rs",
+            "src/handlers/run/net_bridge.rs",
             "src/telemetry/mod.rs",
             "src/main.rs",
             "src/handlers/scans/",

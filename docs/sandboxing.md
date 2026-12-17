@@ -23,7 +23,7 @@ deny_write = ["~/.git"]
 
 Paths use explicit prefixes: `~` for home, relative paths for the current directory. Enforcement uses platform-native mechanisms:
 - **macOS**: Seatbelt sandbox
-- **Linux**: `systemd-run` or `bubblewrap` (automatic fallback)
+- **Linux**: `systemd-run` or `bubblewrap` (automatic fallback) for filesystem rules; sandboxed runs always use `bubblewrap` (see the network boundary below)
 - **Windows and other unsupported platforms**: Validation fails closed; the run does not proceed with the native backend
 
 `stashbase doctor` shows which of these a run would use (`Native sandbox`) and whether the `secret_scan` hook can confine its scan (`Hook sandbox`), with what to install when one is missing.
@@ -34,7 +34,19 @@ Glob and `re:` regex entries (see [Agent Profiles](agent-profiles.md#filesystem-
 
 The agent inherits your shell's environment, except `STASHBASE_API_KEY`, the source names of the profile's secret bindings and proxy variables (the sandbox sets its own). A token you exported (`GITHUB_TOKEN`, `OPENAI_API_KEY`) reaches the agent as a real value. `agent run` warns about credential-looking variables and `agent validate` lists them (see [Agent Profiles](agent-profiles.md#inherited-shell-variables)).
 
-Existing file descriptors and data already in process memory remain unrestricted. Network egress is still enforced the same way it is under the Docker backend — through the loopback credential proxy and `egress_hosts`/`deny_hosts` — but there is no network-layer firewall backing that up the way there is for Docker; a process that ignores `HTTPS_PROXY`/`HTTP_PROXY` entirely and opens a raw connection can reach the network directly under the native backend.
+Existing file descriptors and data already in process memory remain unrestricted.
+
+Network egress goes through the loopback credential proxy and `egress_hosts`/`deny_hosts`, and the native backend also enforces it at the network layer, so a process that ignores `HTTPS_PROXY`/`HTTP_PROXY` and opens a raw connection (`curl --noproxy '*'`) can't get past the proxy:
+- **macOS**: Seatbelt denies all inbound and outbound network access except connections to the proxy's loopback port (and localhost, when the profile sets `allow_network_listeners = true`).
+- **Linux**: the agent runs under `bwrap --unshare-net`, in a network namespace of its own that has only a loopback interface, so it has no route anywhere. The proxy stays outside on the host's loopback and is bridged in. The host side listens on a Unix socket private to your user (in `$XDG_RUNTIME_DIR`, or the temp directory) and forwards each connection to the proxy. Inside the namespace the `stashbase` binary listens on the proxy's address, forwards to that socket and starts the agent, so the agent's proxy variables stay unchanged. Only the proxy is bridged: a sandboxed agent on Linux can't reach other services on the host's `localhost` (a local database, a dev server), and servers it starts itself listen inside its own namespace. Use the Docker backend, or a run without the sandbox, when the agent needs host-only services.
+
+A network namespace doesn't cover Unix sockets bound to a path or the host's processes, and both would let an agent act outside it (`docker.sock` can start a container on the host network, the D-Bus user bus can run `systemd-run --user`, a tmux server runs whatever it's sent). So sandboxed Linux runs also:
+- start the agent behind a seccomp filter that refuses to create Unix sockets (`socket(AF_UNIX, …)` fails with `EACCES`), like Seatbelt's Unix-socket rules on macOS. `socketpair()` still works for ordinary IPC. Docker, D-Bus, ssh-agent and gpg-agent (commit signing) are unavailable to the agent. The filter also refuses `io_uring`, whose socket operations it can't see, and syscalls made through another ABI (32-bit). It needs an x86-64 or arm64 CPU: elsewhere the run fails closed.
+- run the agent in a PID namespace of its own, so it can't see, signal or attach to host processes.
+
+`allow_network_listeners = true` leaves Unix sockets to the agent, as it does on macOS, for test runners that need them. On Linux that includes every Unix socket the user can reach, `docker.sock` too, so only set it for agents you'd trust with those.
+
+The network boundary fails closed: when bubblewrap isn't installed or can't create a network namespace (common inside an unprivileged container, or when user namespaces are disabled by `kernel.unprivileged_userns_clone=0` or an AppArmor policy), the run stops with an error and doesn't start the agent without it. A `systemd-run --user` scope isn't used for this: it accepts `IPAddressDeny=` but doesn't enforce it without root.
 
 **Windows users**: the native backend doesn't support Windows at all, but the Docker backend does — it only needs Docker Desktop, not any platform-native sandboxing primitive. `agent validate` correctly checks Docker readiness instead of the native mechanisms for a Docker-backend profile, so it won't falsely report Windows as unsupported for a profile that sets `backend = "docker"`.
 
