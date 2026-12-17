@@ -1173,6 +1173,13 @@ pub async fn handle_cli(args: Cli) -> Exit {
                             "Warning: Egress-only profile. No Stashbase-managed secrets are granted to this agent."
                         );
                     }
+                    if let Some(note) =
+                        crate::handlers::agent::validate::linux_unix_socket_note(&profile)
+                    {
+                        if !silent {
+                            eprintln!("Note: allow_network_listeners: {note}");
+                        }
+                    }
 
                     let is_remote = agent_run.remote;
                     if !is_remote && !profile.personal_credentials.is_empty() {

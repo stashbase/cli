@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 pub struct AgentProfile {
     pub file: Option<String>,
     pub egress_hosts: Option<Vec<String>>,
-    /// On macOS, allows a sandboxed child to bind a test or worker listener. On macOS and
-    /// Linux it also leaves Unix sockets to the child.
+    /// On macOS, allows a sandboxed child to bind a test or worker listener and use Unix
+    /// sockets in temporary directories. No effect on Linux, where listeners already work
+    /// inside the network namespace and Unix sockets stay blocked.
     #[serde(default)]
     pub allow_network_listeners: bool,
     /// Destinations denied after both secret and ordinary egress rules are evaluated.
