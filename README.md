@@ -90,6 +90,7 @@ When the agent hits something the profile doesn't allow, the run ends with a one
   - [Docker Sandbox Backend](#docker-sandbox-backend)
   - [Parallel Agents in Git Worktrees](#parallel-agents-in-git-worktrees)
   - [Remote Agent Sessions](#remote-agent-sessions)
+  - [Cloud Sandboxes](#cloud-sandboxes)
   - [MCP Tools Authorization](#mcp-tools-authorization)
   - [Audit Logs and Session Revocation](#audit-logs-and-session-revocation)
 - [Threat Model and Security Boundary](#threat-model-and-security-boundary)
@@ -294,7 +295,7 @@ deny_write = [".git", "~/.ssh", "~/.aws"]
 
 Entries can also be globs (`"**/.env*"`, `"~/.config/*/token"`) or regexes prefixed `re:` (`"re:^~/.*\\.pem$"`). On macOS, patterns are checked on every access. On Linux and with the Docker backend, they're expanded when the run starts, so files created during the run aren't covered. See [Agent Profiles](docs/agent-profiles.md#filesystem-network-restrictions-and-sandbox-backends) for the full syntax.
 
-On macOS, Stashbase wraps the agent in Seatbelt, which enforces filesystem rules. On Linux and WSL2, it uses `systemd-run --user` with cgroup IP rules, or falls back to `bubblewrap` for namespace isolation. Windows native is not implemented; use WSL2 instead.
+On macOS, Stashbase wraps the agent in Seatbelt, which enforces filesystem rules. On Linux and WSL2, it uses `systemd-run --user` or `bubblewrap` for filesystem rules. Windows native is not implemented; use WSL2 instead.
 
 Denied reads see empty content (a genuine empty regular file, not `/dev/null` — that's a character device, which confuses tooling that expects a normal file at that path); denied writes go to an empty overlay. Existing file descriptors and data already in memory are not affected. These are policy-only; these profiles do not require secrets.
 
@@ -302,11 +303,11 @@ Denied reads see empty content (a genuine empty regular file, not `/dev/null` �
 
 Every `agent run` denies the child direct network access. The agent communicates only through the embedded proxy on localhost. This prevents a tool from bypassing the proxy with a direct internet connection.
 
-On macOS, this uses the deprecated `sandbox-exec` utility. On Linux and WSL2, it uses `systemd-run --user --scope` with cgroup rules.
+On macOS, this uses the deprecated `sandbox-exec` utility. On Linux and WSL2, the agent runs under `bubblewrap` in its own network namespace with only loopback, and the proxy is bridged in, so `curl --noproxy '*'` has no route out. A seccomp filter also blocks Unix sockets bound to a path (`docker.sock`, the D-Bus user bus, ssh-agent, tmux servers), and the agent sees only its own processes. If bubblewrap is missing or can't create the namespace, the run stops with an error. See [docs/sandboxing.md](docs/sandboxing.md) for details.
 
 This is network containment only, not filesystem, process-memory, or kernel isolation.
 
-**If Docker is available, prefer the Docker sandbox backend below over the native one** — it's meaningfully stronger: filesystem access is allow-list rather than deny-list (nothing outside the working directory is visible at all, instead of specific paths being blocked), network egress is enforced at the network layer rather than relying on the agent to honor its proxy environment variables, and it works identically across macOS, Linux, and Windows (via Docker Desktop) instead of needing platform-specific mechanisms with a Windows gap. The native backend remains the default for now since it needs nothing beyond the CLI itself, but Docker is the recommended choice whenever it's an option.
+**If Docker is available, prefer the Docker sandbox backend below over the native one** — it's meaningfully stronger: filesystem access is allow-list rather than deny-list (nothing outside the working directory is visible at all, instead of specific paths being blocked), it gets a network-layer firewall on every platform (native runs get one on Linux, not on macOS), and it works identically across macOS, Linux, and Windows (via Docker Desktop) instead of needing platform-specific mechanisms with a Windows gap. The native backend remains the default for now since it needs nothing beyond the CLI itself, but Docker is the recommended choice whenever it's an option.
 
 ### Docker Sandbox Backend
 
@@ -376,6 +377,30 @@ stashbase agent run --remote --remote-mode full --profile coding -- codex
 `--remote-mode full` sends all agent traffic through the remote proxy, so the remote side sees and enforces policy on everything. Both modes are available on paid plans, and workspace policy can enforce one of them. A session also runs in `full` when a credential binding covers every host (`hosts = ["*"]` in the binding, not `egress_hosts = ["*"]`, which doesn't affect routing) and so can't be listed. If a mode is not allowed, the CLI says which one is. In credential mode, requests to a host that is not routed cannot carry a credential placeholder; the relay refuses them (`proxy.credential_host_not_routed`) instead of sending the placeholder upstream. The audit log records the session's routing mode and, for each event, whether it went `remote` or `direct`; `stashbase agent logs summary --group-by route` summarizes the split. A remote HTTPS tunnel is opaque to the local relay, so for remote hosts the local log shows the connection and the requests inside it appear in the remote-side logs, while direct hosts get full per-request local logging. If Stashbase does not return a host list (an older service), the CLI falls back to `full` and says so.
 
 Remote Agent Proxy is not a general network sandbox; it relays supported HTTP traffic for supported coding-agent workflows. SSH, raw TCP, and arbitrary third-party integrations are unsupported.
+
+### Cloud Sandboxes
+
+Run an agent in a Stashbase cloud sandbox instead of on your machine. From a Git checkout, with an API key that has the **Manage sandboxes** permission:
+
+```bash
+stashbase agent run --cloud --profile coding -- claude
+```
+
+The CLI creates a sandbox, copies your checkout (tracked and new files, not ignored ones; deny rules respected) with your Git identity, and runs the agent there under the same profile, in tmux. Fetch its work back with `git fetch sandbox`. Choose a size with `--cloud-size 2gb|4gb` and a name with `--cloud-name`.
+
+Manage sandboxes directly with `stashbase sandboxes` (alias `sbx`):
+
+```bash
+stashbase sandboxes create --size 2gb --name dev   # --repo <URL> to clone a repository
+stashbase sandboxes list
+stashbase sandboxes connect dev    # resumes a paused sandbox; tmux by default, or -- <command>
+stashbase sandboxes ssh-config     # SSH entries for ssh, scp, rsync, VS Code and port forwarding
+stashbase sandboxes rename dev api
+stashbase sandboxes restart api
+stashbase sandboxes delete api
+```
+
+`stashbase sandboxes` replaces the `stashbase vms` commands, which were removed in v0.30.0. See [Agent Profiles](docs/agent-profiles.md#run-in-a-cloud-sandbox) for what a cloud run copies and which profile settings it needs.
 
 ### MCP Tools Authorization
 

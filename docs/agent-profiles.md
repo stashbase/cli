@@ -166,7 +166,7 @@ deny_read = [
 - On macOS, the native backend matches patterns every time a file is accessed, so files the agent creates during the run are covered. Linux and the Docker backend expand patterns once, when the run starts; files created later aren't covered. `stashbase agent validate` warns about this, and `stashbase agent explain` lists each pattern with how it's matched.
 - Patterns aren't supported on Windows; validation fails.
 
-By default, enforcement uses the platform-native mechanism (Seatbelt on macOS, `systemd-run`/`bubblewrap` on Linux). **If Docker is available, prefer `[sandbox] backend = "docker"` instead** — it's meaningfully stronger (allow-list filesystem access, a real network-layer firewall, and it works on Windows too, unlike the native backend).
+By default, enforcement uses the platform-native mechanism (Seatbelt on macOS, `bubblewrap` with its own network namespace on Linux; see [sandboxing](sandboxing.md)). **If Docker is available, prefer `[sandbox] backend = "docker"` instead** — it's meaningfully stronger (allow-list filesystem access, a network-layer firewall on every platform, and it works on Windows too, unlike the native backend).
 
 See **[Sandboxing](sandboxing.md)** for the full picture: both backends, how the Docker backend's network firewall is enforced, custom images, git identity forwarding, login persistence, and Codex/Claude Code OAuth quirks.
 
