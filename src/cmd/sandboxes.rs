@@ -63,7 +63,7 @@ pub struct SandboxSshConfig {}
 
 #[derive(Debug, Args)]
 #[command(
-    override_usage = "sandboxes create [--name <NAME>] [--repo <URL>] [--agent <AGENT>] [--size <SIZE>] [--no-connect]"
+    override_usage = "sandboxes create [--name <NAME>] [--repo <URL>] [--size <SIZE>] [--no-connect]"
 )]
 pub struct SandboxCreate {
     /// A name, unique among your cloud sandboxes: lowercase letters, digits and hyphens (up to 40)
@@ -74,10 +74,8 @@ pub struct SandboxCreate {
     #[arg(long, value_name = "URL")]
     pub repo: Option<String>,
 
-    /// The agent to open in the cloud sandbox's terminal
-    #[arg(long, value_parser = ["claude", "codex", "gemini", "opencode"])]
-    pub agent: Option<String>,
-
+    // No --agent: a sandbox would start that agent bare, without a profile. Agents go through
+    // `stashbase agent run --cloud`, which runs them under one. The API still accepts an agent.
     /// 2gb: 1 vCPU with 2 GB of memory. 4gb: 2 vCPUs with 4 GB, for builds and editors; uses
     /// hours 2x faster
     #[arg(long, value_enum, default_value = "2gb")]

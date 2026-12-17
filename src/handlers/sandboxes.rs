@@ -80,9 +80,9 @@ fn state_label(state: &str) -> String {
     }
 }
 
-/// A command to run, highlighted like elsewhere in the CLI.
+/// A command named in a sentence: plain text, so messages read as normal prose.
 fn command(text: String) -> String {
-    format!("`{text}`").blue_if_tty()
+    text
 }
 
 fn reference(sandbox: &Sandbox) -> &str {
@@ -91,8 +91,8 @@ fn reference(sandbox: &Sandbox) -> &str {
 
 fn label(sandbox: &Sandbox) -> String {
     match &sandbox.name {
-        Some(name) => format!("{} ({})", name.blue_bold_if_tty(), sandbox.id),
-        None => sandbox.id.as_str().blue_bold_if_tty(),
+        Some(name) => format!("{name} ({})", sandbox.id),
+        None => sandbox.id.clone(),
     }
 }
 
@@ -124,7 +124,7 @@ async fn run(cmd: SandboxCommand, api_key: &str, json: bool, silent: bool) -> Re
                     api_key,
                     args.name.as_deref(),
                     repo.as_deref(),
-                    args.agent.as_deref(),
+                    None,
                     args.size.resources(),
                 ),
             )
@@ -414,7 +414,7 @@ fn load_or_create_key(dir: &Path) -> Result<String> {
             .arg(&key)
             .stdin(std::process::Stdio::null())
             .status()
-            .context("`ssh-keygen` was not found on this computer.")?;
+            .context("ssh-keygen was not found on this computer.")?;
         if !status.success() {
             bail!("ssh-keygen failed.");
         }
@@ -423,7 +423,7 @@ fn load_or_create_key(dir: &Path) -> Result<String> {
         .args(["-y", "-f"])
         .arg(&key)
         .output()
-        .context("`ssh-keygen` was not found on this computer.")?;
+        .context("ssh-keygen was not found on this computer.")?;
     let public = String::from_utf8_lossy(&output.stdout);
     let mut parts = public.split_whitespace();
     match (output.status.success(), parts.next(), parts.next()) {
@@ -602,7 +602,7 @@ async fn connect(
     }
     let status = ssh
         .status()
-        .context("`ssh` was not found on this computer.")?;
+        .context("ssh was not found on this computer.")?;
     drop(cleanup);
     if status.code() == Some(255) {
         eprintln!(
@@ -660,7 +660,7 @@ async fn ssh_config(api_key: &str, quiet: bool) -> Result<std::path::PathBuf> {
         })
         .collect();
     let config = format!(
-        r#"# Written by `stashbase sandboxes ssh-config`; run it again to refresh names for editors.
+        r#"# Written by stashbase sandboxes ssh-config; run it again to refresh names for editors.
 {aliases}
 Host stashbase-*
   ControlPath none
@@ -740,7 +740,7 @@ async fn ssh_prepare(api_key: &str, host: &str, alias: Option<&str>) -> Result<(
     let target = host
         .strip_prefix("stashbase-")
         .filter(|target| is_ssh_sandbox_id(target))
-        .context("Run `stashbase sandboxes ssh-config` to refresh cloud sandbox SSH names.")?;
+        .context("Run stashbase sandboxes ssh-config to refresh cloud sandbox SSH names.")?;
     let alias = alias.unwrap_or(host);
     let name = alias
         .strip_prefix("stashbase-")
@@ -749,7 +749,7 @@ async fn ssh_prepare(api_key: &str, host: &str, alias: Option<&str>) -> Result<(
     let sandbox = find(api_key, name, true).await?;
     ensure!(
         sandbox.id == target,
-        "Cloud sandbox SSH name {alias} has changed. Run `stashbase sandboxes ssh-config` to refresh it."
+        "Cloud sandbox SSH name {alias} has changed. Run stashbase sandboxes ssh-config to refresh it."
     );
 
     let dir = sandboxes_dir()?;

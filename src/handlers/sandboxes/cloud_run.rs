@@ -61,7 +61,7 @@ pub(crate) async fn handle_cloud_agent_run(
     let cwd = std::env::current_dir()?.canonicalize()?;
     let root = PathBuf::from(
         git_line(&cwd, &["rev-parse", "--show-toplevel"])
-            .context("Run `stashbase agent run --cloud` inside a Git repository.")?,
+            .context("Run stashbase agent run --cloud inside a Git repository.")?,
     )
     .canonicalize()?;
     ensure!(
@@ -90,7 +90,7 @@ pub(crate) async fn handle_cloud_agent_run(
     let profile = &selected.loaded.profile;
     ensure!(
         profile.file.is_none(),
-        "Agent profile '{}' configures a local secrets file. Remove `file` and use Stashbase-managed secret bindings to run in a cloud sandbox.",
+        "Agent profile '{}' configures a local secrets file. Remove its file setting and use Stashbase-managed secret bindings to run in a cloud sandbox.",
         cmd.profile
     );
     if profile
@@ -107,7 +107,7 @@ pub(crate) async fn handle_cloud_agent_run(
     );
     ensure!(
         !api_key.is_empty(),
-        "A Stashbase API key is required to create a cloud sandbox. Run `stashbase setup`."
+        "A Stashbase API key is required to create a cloud sandbox. Run stashbase setup."
     );
 
     let has_submodules = git_output(&root, &["ls-files", "--stage", "-z"])?
@@ -566,7 +566,7 @@ fn git_output(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .context("Could not start Git.")?;
     ensure!(
         output.status.success(),
-        "`git {}` failed: {}",
+        "git {} failed: {}",
         args.join(" "),
         String::from_utf8_lossy(&output.stderr).trim_end()
     );
