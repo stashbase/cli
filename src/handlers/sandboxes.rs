@@ -91,8 +91,8 @@ fn reference(sandbox: &Sandbox) -> &str {
 
 fn label(sandbox: &Sandbox) -> String {
     match &sandbox.name {
-        Some(name) => format!("{name} ({})", sandbox.id),
-        None => sandbox.id.clone(),
+        Some(name) => format!("{} ({})", name.bold_if_tty(), sandbox.id),
+        None => sandbox.id.as_str().bold_if_tty(),
     }
 }
 
