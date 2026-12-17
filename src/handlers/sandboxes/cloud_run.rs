@@ -4,7 +4,7 @@ use std::{
     fs::{self, File},
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 use anyhow::{bail, ensure, Context, Result};
@@ -16,7 +16,10 @@ use crate::{
     config::config::select_agent_profile,
     exit::Exit,
     handlers::{
-        run::entry::shell_quote,
+        run::{
+            entry::shell_quote,
+            fs_rules::{parse_fs_rules, FsRule},
+        },
         ssh::{
             profile_source_name, ssh_agent_command_with_options, ssh_agent_options,
             LOCATE_CONFIG_DIR,
@@ -110,23 +113,23 @@ pub(crate) async fn handle_cloud_agent_run(
         "A Stashbase API key is required to create a cloud sandbox. Run stashbase setup."
     );
 
-    let has_submodules = git_output(&root, &["ls-files", "--stage", "-z"])?
+    let index = git_output(&root, &["ls-files", "--stage", "-z"])?;
+    if index
         .split(|&byte| byte == 0)
-        .any(|entry| entry.starts_with(b"160000 "));
-    if has_submodules {
+        .any(|entry| entry.starts_with(b"160000 "))
+    {
         return refuse(CloudRunInputValidationError::Submodules);
     }
+
     let mut files = repo_files(&root)?;
-    // Files the profile denies reading never leave the laptop: the agent couldn't read them in the
-    // sandbox anyway, and anyone with a shell there could. Same matcher as local runs.
     let base = std::env::current_dir().context("Could not read the current folder.")?;
-    let denied =
-        crate::handlers::run::fs_rules::parse_fs_rules(&profile.filesystem.deny_read, &base)
-            .map_err(|error| anyhow::anyhow!("Invalid deny_read entry: {error}"))?;
+    let denied = parse_fs_rules(&profile.filesystem.deny_read, &base)
+        .map_err(|error| anyhow::anyhow!("Invalid deny_read entry: {error}"))?;
+    check_git_upload(&root, &index, &denied, &files)?;
     let skipped: Vec<PathBuf> = files
         .iter()
         .filter(|path| !path.starts_with(".git"))
-        .filter(|path| denied.iter().any(|rule| rule.matches(&root.join(path))))
+        .filter(|path| is_denied(&denied, &root.join(path)))
         .cloned()
         .collect();
     for path in &skipped {
@@ -165,6 +168,10 @@ pub(crate) async fn handle_cloud_agent_run(
     } else {
         false
     };
+    ensure!(
+        !is_denied(&denied, profile_path) && !is_denied(&denied, &profile_path.canonicalize()?),
+        "The selected agent profile is denied by a deny_read rule and cannot be uploaded."
+    );
     let global_profile = if ships_with_repo {
         None
     } else {
@@ -581,13 +588,24 @@ async fn create_cloud_sandbox(
     }
 }
 
-fn git_output(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
-        .current_dir(root)
-        .args(args)
+fn checkout_git(root: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.current_dir(root)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_GRAFT_FILE")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1");
+    git
+}
+
+fn git_output(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let output = checkout_git(root)
+        .args(args)
         .output()
         .context("Could not start Git.")?;
     ensure!(
@@ -604,6 +622,129 @@ fn git_line(root: &Path, args: &[&str]) -> Result<String> {
     Ok(line.strip_suffix('\n').unwrap_or(&line).to_owned())
 }
 
+fn git_path(bytes: &[u8]) -> Result<&Path> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(Path::new(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    Ok(Path::new(std::str::from_utf8(bytes)?))
+}
+
+fn is_denied(rules: &[FsRule], path: &Path) -> bool {
+    rules.iter().any(|rule| rule.matches(path))
+}
+
+fn check_git_upload(
+    root: &Path,
+    index: &[u8],
+    denied: &[FsRule],
+    files: &BTreeSet<PathBuf>,
+) -> Result<()> {
+    let objects = Path::new(".git/objects");
+    ensure!(
+        fs::symlink_metadata(root.join(objects)).is_ok_and(|info| info.is_dir()),
+        "Cloud uploads require a self-contained .git/objects directory."
+    );
+    for path in files.iter().filter(|path| path.starts_with(".git")) {
+        let absolute = root.join(path);
+        ensure!(
+            path != Path::new(".git/commondir")
+                && (!path.starts_with(objects)
+                    || (!fs::symlink_metadata(&absolute)?.is_symlink()
+                        && path != Path::new(".git/objects/info/alternates")
+                        && path.extension() != Some(OsStr::new("promisor")))),
+            "Cloud uploads require a self-contained Git object store. Found '{}'.",
+            path.display()
+        );
+        ensure!(
+            !is_denied(denied, &absolute),
+            "A deny_read rule matches Git metadata at '{}'. This checkout cannot be uploaded.",
+            path.display()
+        );
+    }
+
+    git_output(root, &["fsck", "--connectivity-only", "--no-dangling"])
+        .context("Cloud uploads require a self-contained Git object store.")?;
+
+    if denied.is_empty() {
+        return Ok(());
+    }
+
+    let check_path = |bytes| -> Result<()> {
+        let path = git_path(bytes)?;
+        ensure!(
+            !is_denied(denied, &root.join(path)),
+            "A deny_read rule matches '{}' in the Git index or history. This checkout cannot be uploaded.",
+            path.display()
+        );
+        Ok(())
+    };
+    for entry in index
+        .split(|&byte| byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let tab = entry
+            .iter()
+            .position(|&byte| byte == b'\t')
+            .context("Invalid Git index entry.")?;
+        check_path(&entry[tab + 1..])?;
+    }
+
+    // The archive includes unreachable objects too, so checking refs alone is insufficient.
+    let objects = git_output(root, &["cat-file", "--batch-all-objects", "--batch-check"])?;
+    let mut commits = Vec::new();
+    for object in objects.split(|&byte| byte == b'\n') {
+        let mut fields = object.split(|&byte| byte == b' ');
+        if let (Some(oid), Some(b"commit")) = (fields.next(), fields.next()) {
+            commits.extend_from_slice(oid);
+            commits.push(b'\n');
+        }
+    }
+    if commits.is_empty() {
+        return Ok(());
+    }
+
+    let mut log = checkout_git(root)
+        .args([
+            "log",
+            "--stdin",
+            "--format=",
+            "--name-only",
+            "-z",
+            "--root",
+            "--full-history",
+            "-m",
+            "--no-renames",
+            "--no-ext-diff",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Could not start Git history validation.")?;
+    let mut stdin = log.stdin.take().context("Could not open Git stdin.")?;
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(&commits));
+        let output = log.wait_with_output()?;
+        ensure!(
+            output.status.success(),
+            "Could not inspect Git history: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        writer.join().expect("Git stdin writer panicked")?;
+        Ok::<_, anyhow::Error>(output.stdout)
+    })?;
+    for path in output
+        .split(|&byte| byte == 0)
+        .filter(|path| !path.is_empty())
+    {
+        check_path(path)?;
+    }
+    Ok(())
+}
+
 fn repo_files(root: &Path) -> Result<BTreeSet<PathBuf>> {
     let mut files = BTreeSet::new();
     let listed = git_output(root, &["ls-files", "-co", "--exclude-standard", "-z"])?;
@@ -611,13 +752,7 @@ fn repo_files(root: &Path) -> Result<BTreeSet<PathBuf>> {
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
     {
-        #[cfg(unix)]
-        let path = {
-            use std::os::unix::ffi::OsStrExt;
-            Path::new(OsStr::from_bytes(bytes))
-        };
-        #[cfg(not(unix))]
-        let path = Path::new(std::str::from_utf8(bytes)?);
+        let path = git_path(bytes)?;
 
         // A tracked path can be missing or replaced with a directory or a symlink.
         // Never follow a symlink in a parent component into files outside Git's list.
@@ -734,4 +869,62 @@ fn add_git_remote(root: &Path, host: &str, repo: &str, id: &str) -> Result<Strin
     git_output(root, &["remote", "add", &name, &url])
         .with_context(|| format!("Could not add the Git remote '{name}' for the cloud sandbox."))?;
     Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_upload_checks_denied_git_paths_and_borrowed_objects() -> Result<()> {
+        let temp = std::env::temp_dir().join(format!("stashbase-cloud-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&temp)?;
+        let result = (|| {
+            let root = temp.join("repo");
+            fs::create_dir(&root)?;
+            git_output(&root, &["init"])?;
+            let denied = [FsRule::Path(root.join("private.txt").display().to_string())];
+            let validate = || {
+                let index = git_output(&root, &["ls-files", "--stage", "-z"])?;
+                check_git_upload(&root, &index, &denied, &repo_files(&root)?)
+            };
+            let commit = || {
+                git_output(
+                    &root,
+                    &[
+                        "-c",
+                        "user.name=Cloud test",
+                        "-c",
+                        "user.email=cloud@example.invalid",
+                        "commit",
+                        "--no-gpg-sign",
+                        "-m",
+                        "fixture",
+                    ],
+                )
+            };
+
+            fs::write(root.join("public.txt"), "public fixture")?;
+            git_output(&root, &["add", "public.txt"])?;
+            commit()?;
+            fs::write(root.join("private.txt"), "private fixture")?;
+            validate()?;
+
+            git_output(&root, &["add", "private.txt"])?;
+            fs::remove_file(root.join("private.txt"))?;
+            assert!(validate().unwrap_err().to_string().contains("private.txt"));
+            commit()?;
+            git_output(&root, &["reset", "--hard", "HEAD^"])?;
+            git_output(&root, &["reflog", "expire", "--expire=all", "--all"])?;
+            assert!(validate().unwrap_err().to_string().contains("private.txt"));
+
+            git_output(&temp, &["clone", "--shared", "repo", "shared"])?;
+            let shared = temp.join("shared");
+            let error = check_git_upload(&shared, &[], &[], &repo_files(&shared)?).unwrap_err();
+            assert!(error.to_string().contains("objects/info/alternates"));
+            Ok(())
+        })();
+        fs::remove_dir_all(&temp)?;
+        result
+    }
 }
