@@ -16,5 +16,4 @@ pub mod setup;
 pub mod shared;
 pub mod ssh;
 pub mod telemetry;
-pub mod virtual_machines;
 pub mod webhooks;

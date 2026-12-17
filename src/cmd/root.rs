@@ -105,10 +105,6 @@ pub enum EntityType {
     #[clap(name = "sandboxes", aliases = &["sandbox", "sbx"])]
     Sandboxes(crate::cmd::sandboxes::SandboxCommand),
 
-    /// Manage and connect to virtual machines
-    #[clap(name = "vms", aliases = &["vm"])]
-    Vms(crate::cmd::virtual_machines::VirtualMachineCommand),
-
     /// Open web dashboard
     #[clap(name = "open", aliases = &["dashboard"])]
     Open,

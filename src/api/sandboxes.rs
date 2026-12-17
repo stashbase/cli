@@ -139,10 +139,13 @@ fn url(path: &str) -> String {
     format!("{}/v1/sandboxes{}", client::get_api_url(), path)
 }
 
+pub(crate) fn aborted() -> bool {
+    crate::REQUEST_ABORTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Ctrl+C sets REQUEST_ABORTED: no new request starts, and a pending one stops. Polling loops
 /// send a request every round, so they stop too.
 async fn send<T: serde::de::DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T> {
-    use crate::api::virtual_machines::aborted;
     if aborted() {
         bail!("Cancelled.");
     }
