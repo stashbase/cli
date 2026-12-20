@@ -523,7 +523,7 @@ See [personal-credentials.md](./agent-profiles/personal-credentials.md) for more
 
 Common patterns for GitHub, Codex, Claude Code, and generic HTTP APIs:
 
-See [integrations.md](./agent-profiles/integrations.md) for practical examples. A starter profile for OpenCode is in [examples/opencode.toml](./agent-profiles/examples/opencode.toml).
+See [integrations.md](./agent-profiles/integrations.md) for practical examples. Starter profiles for OpenCode and Antigravity CLI are in [examples/opencode.toml](./agent-profiles/examples/opencode.toml) and [examples/antigravity.toml](./agent-profiles/examples/antigravity.toml).
 
 ## Validate and Inspect Profiles
 

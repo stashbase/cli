@@ -1,0 +1,19 @@
+# Antigravity CLI (`agy`, Google's successor to Gemini CLI), egress only.
+# Log in once outside the run (`agy`), then:
+#   cp docs/agent-profiles/examples/antigravity.toml .stashbase/agents/
+#   stashbase agent validate --profile antigravity
+#   stashbase agent run --profile antigravity -- agy
+#
+# agy starts a local server on a loopback port, so the profile allows
+# listeners. On macOS that also allows connections to localhost.
+#
+# The three hosts are what agy needs to start and answer a prompt
+# (`agy --no-server -p "..."`). It also requested lh3.googleusercontent.com
+# and ran fine without it. If a run is missing a host, it shows up as a block:
+# `stashbase agent allow` adds it to this profile.
+allow_network_listeners = true
+egress_hosts = [
+  "daily-cloudcode-pa.googleapis.com",
+  "play.googleapis.com",
+  "www.googleapis.com",
+]
