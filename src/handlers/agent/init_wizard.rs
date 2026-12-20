@@ -23,6 +23,8 @@ const DOCS_URL: &str = "https://stashbase.dev/docs/agent-profiles";
 pub enum CodingAgent {
     ClaudeCode,
     Codex,
+    OpenCode,
+    Antigravity,
     Other(String),
 }
 
@@ -31,6 +33,8 @@ impl CodingAgent {
         match self {
             Self::ClaudeCode => "claude",
             Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+            Self::Antigravity => "agy",
             Self::Other(command) => command,
         }
     }
@@ -40,6 +44,16 @@ impl CodingAgent {
         let hosts: &[&str] = match self {
             Self::ClaudeCode => &["api.anthropic.com", "platform.claude.com"],
             Self::Codex => &["chatgpt.com", "api.openai.com", "auth.openai.com"],
+            // OpenCode Zen and its model catalog. Other providers the user
+            // connects in OpenCode are added as extra hosts.
+            Self::OpenCode => &["opencode.ai", "models.dev"],
+            // The least `agy` needs to start and answer a prompt, plus the
+            // OAuth token endpoint it calls to refresh an expired login.
+            Self::Antigravity => &[
+                "daily-cloudcode-pa.googleapis.com",
+                "www.googleapis.com",
+                "oauth2.googleapis.com",
+            ],
             Self::Other(_) => &[],
         };
         hosts.iter().map(|host| host.to_string()).collect()
@@ -49,8 +63,20 @@ impl CodingAgent {
         match self {
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
+            Self::OpenCode => "OpenCode",
+            Self::Antigravity => "Antigravity CLI",
             Self::Other(command) => command,
         }
+    }
+
+    /// `agy` binds a loopback port for its own server and won't start without it.
+    fn needs_network_listeners(&self) -> bool {
+        matches!(self, Self::Antigravity)
+    }
+
+    /// The default Docker sandbox image only has Claude Code and Codex.
+    pub fn in_default_docker_image(&self) -> bool {
+        !matches!(self, Self::OpenCode | Self::Antigravity)
     }
 }
 
@@ -120,6 +146,9 @@ pub fn render_profile(answers: &WizardAnswers) -> Result<String> {
         CredentialSource::None | CredentialSource::Environment { .. } => {}
     }
     root.insert("egress_hosts".into(), strings(answers.egress_hosts()));
+    if answers.agent.needs_network_listeners() {
+        root.insert("allow_network_listeners".into(), Value::Boolean(true));
+    }
 
     if answers.protect_files {
         let mut filesystem = Table::new();
@@ -264,7 +293,13 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
     let Some(agent_index) = select(
         &theme,
         "Coding agent",
-        &["Claude Code", "Codex", "Other"],
+        &[
+            "Claude Code",
+            "Codex",
+            "OpenCode",
+            "Antigravity CLI",
+            "Other",
+        ],
         0,
     )?
     else {
@@ -273,6 +308,8 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
     let agent = match agent_index {
         0 => CodingAgent::ClaudeCode,
         1 => CodingAgent::Codex,
+        2 => CodingAgent::OpenCode,
+        3 => CodingAgent::Antigravity,
         _ => CodingAgent::Other(text(&theme, "Command that starts the agent", None, false)?),
     };
 
@@ -362,6 +399,12 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
     // without asking (it still enforces the file blocks below).
     if crate::handlers::sandboxes::in_cloud_sandbox() {
         println!("Running in a Stashbase cloud sandbox: the VM is the boundary, using the native sandbox.");
+        partial.docker = false;
+    } else if !partial.agent.in_default_docker_image() {
+        println!(
+            "{} isn't in the default Docker image, so the native sandbox is used.",
+            partial.agent.label()
+        );
         partial.docker = false;
     } else {
         let Some(backend) = select(
@@ -702,6 +745,45 @@ mod tests {
         assert!(!toml.contains("# [filesystem]"));
         let profile = parse(&toml);
         assert!(profile.mcp_servers.is_empty() && profile.config_env.is_empty());
+    }
+
+    #[test]
+    fn opencode_profile_allows_its_own_hosts() {
+        let mut a = answers(CredentialSource::None);
+        a.agent = CodingAgent::OpenCode;
+        let profile = parse(&render_profile(&a).unwrap());
+        assert_eq!(a.agent.command(), "opencode");
+        assert_eq!(
+            profile.egress_hosts.unwrap(),
+            vec!["opencode.ai", "models.dev"]
+        );
+        assert!(!profile.allow_network_listeners);
+    }
+
+    #[test]
+    fn antigravity_profile_allows_its_hosts_and_listeners() {
+        let mut a = answers(CredentialSource::None);
+        a.agent = CodingAgent::Antigravity;
+        let profile = parse(&render_profile(&a).unwrap());
+        assert_eq!(a.agent.command(), "agy");
+        assert_eq!(
+            profile.egress_hosts.unwrap(),
+            vec![
+                "daily-cloudcode-pa.googleapis.com",
+                "www.googleapis.com",
+                "oauth2.googleapis.com"
+            ]
+        );
+        assert!(profile.allow_network_listeners);
+    }
+
+    #[test]
+    fn only_agents_in_the_default_image_offer_docker() {
+        assert!(CodingAgent::ClaudeCode.in_default_docker_image());
+        assert!(CodingAgent::Codex.in_default_docker_image());
+        assert!(CodingAgent::Other("aider".into()).in_default_docker_image());
+        assert!(!CodingAgent::OpenCode.in_default_docker_image());
+        assert!(!CodingAgent::Antigravity.in_default_docker_image());
     }
 
     #[test]
