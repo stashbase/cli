@@ -1,0 +1,12 @@
+# OpenCode (https://opencode.ai), egress only.
+#   cp docs/agent-profiles/examples/opencode.toml .stashbase/agents/
+#   stashbase agent validate --profile opencode
+#   stashbase agent run --profile opencode -- opencode
+#
+# opencode.ai is OpenCode Zen, OpenCode's hosted models. models.dev is the model
+# catalog OpenCode fetches at startup; without it OpenCode still starts.
+#
+# Add the host of any other provider you connect in OpenCode, for example
+# "api.anthropic.com" or "api.openai.com". If a run is missing a host, it shows
+# up as a block: `stashbase agent allow` adds it to this profile.
+egress_hosts = ["opencode.ai", "models.dev"]
