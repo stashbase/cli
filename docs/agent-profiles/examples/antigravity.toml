@@ -9,9 +9,9 @@
 #
 # The first two hosts are the least agy needs to start and answer a prompt
 # (`agy --no-server -p "..."`). oauth2.googleapis.com is where it refreshes an
-# expired login. It also requests play.googleapis.com and
-# lh3.googleusercontent.com and runs fine without them. Interactive sessions
-# may use more. If a run is missing a host, it shows up as a block:
+# expired login. It also requests play.googleapis.com, www.gstatic.com and
+# lh3.googleusercontent.com and runs fine without them. If a run is missing
+# a host, it shows up as a block:
 # `stashbase agent allow` adds it to this profile.
 allow_network_listeners = true
 egress_hosts = [
