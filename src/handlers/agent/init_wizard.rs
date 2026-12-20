@@ -47,8 +47,13 @@ impl CodingAgent {
             // OpenCode Zen and its model catalog. Other providers the user
             // connects in OpenCode are added as extra hosts.
             Self::OpenCode => &["opencode.ai", "models.dev"],
-            // The least `agy` needs to start and answer a prompt.
-            Self::Antigravity => &["daily-cloudcode-pa.googleapis.com", "www.googleapis.com"],
+            // The least `agy` needs to start and answer a prompt, plus the
+            // OAuth token endpoint it calls to refresh an expired login.
+            Self::Antigravity => &[
+                "daily-cloudcode-pa.googleapis.com",
+                "www.googleapis.com",
+                "oauth2.googleapis.com",
+            ],
             Self::Other(_) => &[],
         };
         hosts.iter().map(|host| host.to_string()).collect()
@@ -763,7 +768,11 @@ mod tests {
         assert_eq!(a.agent.command(), "agy");
         assert_eq!(
             profile.egress_hosts.unwrap(),
-            vec!["daily-cloudcode-pa.googleapis.com", "www.googleapis.com"]
+            vec![
+                "daily-cloudcode-pa.googleapis.com",
+                "www.googleapis.com",
+                "oauth2.googleapis.com"
+            ]
         );
         assert!(profile.allow_network_listeners);
     }
