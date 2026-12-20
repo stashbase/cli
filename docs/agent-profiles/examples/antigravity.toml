@@ -7,13 +7,13 @@
 # agy starts a local server on a loopback port, so the profile allows
 # listeners. On macOS that also allows connections to localhost.
 #
-# The three hosts are what agy needs to start and answer a prompt
-# (`agy --no-server -p "..."`). It also requested lh3.googleusercontent.com
-# and ran fine without it. If a run is missing a host, it shows up as a block:
+# The two hosts are the least agy needs to start and answer a prompt
+# (`agy --no-server -p "..."`). It also requests play.googleapis.com and
+# lh3.googleusercontent.com and runs fine without them. Interactive sessions
+# may use more. If a run is missing a host, it shows up as a block:
 # `stashbase agent allow` adds it to this profile.
 allow_network_listeners = true
 egress_hosts = [
   "daily-cloudcode-pa.googleapis.com",
-  "play.googleapis.com",
   "www.googleapis.com",
 ]
