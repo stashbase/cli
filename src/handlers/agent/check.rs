@@ -6,16 +6,27 @@
 use std::{
     fs::File,
     io::{IsTerminal, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::{
-    cmd::agent::AgentInitCommand,
-    handlers::agent::env_check::{credential_looking_inherited_env, secret_likeness},
-    models::agent::AgentProfile,
+    cmd::agent::{AgentCheckCommand, AgentInitCommand},
+    config::config,
+    handlers::{
+        agent::{
+            env_check::{credential_looking_inherited_env, secret_likeness},
+            profiles::{profile_not_found_error, source_label},
+            validate::ensure_profile_is_valid,
+        },
+        run::{
+            extra_paths::resolve_extra_paths,
+            fs_rules::{expand_policy_entries, literal_entry, parse_fs_rules},
+        },
+    },
+    models::agent::{AgentProfile, SandboxBackend},
     utils::{output::get_formatted_json_string, secrets::parse_dotenv_secrets_from_str},
 };
 
@@ -124,6 +135,10 @@ pub struct ProjectFile {
     pub path: String,
     /// `None` when the file could not be parsed.
     pub likely_secrets: Option<usize>,
+    /// Its name says production.
+    pub production: bool,
+    #[serde(skip)]
+    absolute: PathBuf,
 }
 
 #[derive(Debug, Serialize)]
@@ -132,6 +147,9 @@ pub struct HomeFinding {
     pub path: String,
     #[serde(skip)]
     deny: String,
+    /// Every file that holds a credential there.
+    #[serde(skip)]
+    files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Serialize)]
@@ -147,26 +165,20 @@ impl Exposure {
         self.project_files.is_empty() && self.home.is_empty() && self.shell_variables.is_empty()
     }
 
+    fn file_count(&self) -> usize {
+        self.project_files.len() + self.home.len()
+    }
+
     /// The `deny_read` entries that block every file found. Project files are
-    /// blocked by name at any depth, so the entries also work in a global
-    /// profile and for a copy of the file in another package.
+    /// listed one by one: on Linux and in Docker a pattern is searched for
+    /// when the run starts, and that search gives up in very large projects.
     pub fn deny_read(&self) -> Vec<String> {
-        let mut entries = Vec::new();
-        let project = self.project_files.iter().map(|file| {
-            let name = file.path.rsplit('/').next().unwrap_or(&file.path);
-            format!("**/{name}")
-        });
-        for entry in self
-            .home
+        let home = self.home.iter().map(|finding| finding.deny.clone());
+        let project = self
+            .project_files
             .iter()
-            .map(|finding| finding.deny.clone())
-            .chain(project)
-        {
-            if !entries.contains(&entry) {
-                entries.push(entry);
-            }
-        }
-        entries
+            .map(|file| literal_entry(&file.path));
+        home.chain(project).collect()
     }
 }
 
@@ -190,15 +202,22 @@ fn is_dotenv_file(name: &str) -> bool {
         })
 }
 
-fn project_files(cwd: &Path, home: Option<&Path>) -> Vec<ProjectFile> {
+fn is_production_file(name: &str) -> bool {
+    name.split(['.', '-', '_'])
+        .any(|part| matches!(part, "prod" | "production" | "live"))
+}
+
+/// `shown_as` is the prefix for printed paths: empty for the working
+/// directory, the folder itself for a profile's `extra_paths`.
+fn project_files(root: &Path, shown_as: &str, home: Option<&Path>) -> Vec<ProjectFile> {
     // Started from the home directory or above it, "the project" would be
     // everything the user has; look only at the files right there.
-    let depth = if home.is_some_and(|home| home.starts_with(cwd)) {
+    let depth = if home.is_some_and(|home| home.starts_with(root)) {
         1
     } else {
         MAX_PROJECT_DEPTH
     };
-    let mut files = ignore::WalkBuilder::new(cwd)
+    let mut files = ignore::WalkBuilder::new(root)
         .standard_filters(false)
         .follow_links(false)
         .max_depth(Some(depth))
@@ -221,51 +240,74 @@ fn project_files(cwd: &Path, home: Option<&Path>) -> Vec<ProjectFile> {
                     .count()
             });
             (likely_secrets != Some(0)).then(|| ProjectFile {
-                path: entry
-                    .path()
-                    .strip_prefix(cwd)
-                    .unwrap_or(entry.path())
-                    .to_string_lossy()
-                    .into_owned(),
+                path: format!(
+                    "{shown_as}{}",
+                    entry
+                        .path()
+                        .strip_prefix(root)
+                        .unwrap_or(entry.path())
+                        .display()
+                ),
                 likely_secrets,
+                production: is_production_file(&entry.file_name().to_string_lossy()),
+                absolute: entry.path().to_path_buf(),
             })
         })
         .collect::<Vec<_>>();
-    files.sort_by(|left, right| left.path.cmp(&right.path));
+    files.sort_by(|left, right| {
+        (!left.production, &left.path).cmp(&(!right.production, &right.path))
+    });
     files
 }
 
-fn has_private_ssh_key(directory: &Path) -> bool {
-    std::fs::read_dir(directory).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            read_text(&entry.path()).is_some_and(|text| {
+fn private_ssh_keys(directory: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            read_text(path).is_some_and(|text| {
                 text.lines()
                     .next()
                     .is_some_and(|line| line.contains("PRIVATE KEY"))
             })
         })
-    })
+        .collect()
 }
 
 fn home_findings(home: &Path) -> Vec<HomeFinding> {
     let mut findings = Vec::<HomeFinding>::new();
-    if has_private_ssh_key(&home.join(".ssh")) {
+    let keys = private_ssh_keys(&home.join(".ssh"));
+    if !keys.is_empty() {
         findings.push(HomeFinding {
             name: "SSH keys".to_owned(),
             path: "~/.ssh".to_owned(),
             deny: "~/.ssh".to_owned(),
+            files: keys,
         });
     }
     for location in HOME_LOCATIONS {
-        let holds_credential = read_text(&home.join(location.file)).is_some_and(|text| {
+        let file = home.join(location.file);
+        let holds_credential = read_text(&file).is_some_and(|text| {
             location.markers.is_empty()
                 || location.markers.iter().any(|marker| text.contains(marker))
         });
-        if holds_credential && !findings.iter().any(|found| found.name == location.name) {
+        if !holds_credential {
+            continue;
+        }
+        if let Some(found) = findings
+            .iter_mut()
+            .find(|found| found.name == location.name)
+        {
+            found.files.push(file);
+        } else {
             findings.push(HomeFinding {
                 name: location.name.to_owned(),
                 path: format!("~/{}", location.file),
                 deny: location.deny.to_owned(),
+                files: vec![file],
             });
         }
     }
@@ -281,88 +323,349 @@ fn home_findings(home: &Path) -> Vec<HomeFinding> {
                 name: "Stashbase".to_owned(),
                 deny: path.clone(),
                 path,
+                files: vec![file],
             });
         }
     }
     findings
 }
 
-fn shell_variables() -> Vec<String> {
+/// Credential-looking variables an agent started from this shell would get;
+/// with a profile, without those the profile replaces.
+fn shell_variables(profile: Option<&AgentProfile>) -> Vec<String> {
     let variables = || {
         std::env::vars_os()
             .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
     };
-    let mut names = toml::from_str::<AgentProfile>("")
-        .map(|profile| credential_looking_inherited_env(&profile, variables()))
-        .unwrap_or_default()
+    let flagged = match profile {
+        Some(profile) => credential_looking_inherited_env(profile, variables()),
+        None => toml::from_str::<AgentProfile>("")
+            .map(|profile| credential_looking_inherited_env(&profile, variables()))
+            .unwrap_or_default(),
+    };
+    let mut names = flagged
         .into_iter()
         .map(|(name, _)| name)
         .collect::<Vec<_>>();
     // Left out above because `agent run` removes it; a plain agent sees it.
-    if variables().any(|(name, value)| name == "STASHBASE_API_KEY" && !value.trim().is_empty()) {
+    if profile.is_none()
+        && variables().any(|(name, value)| name == "STASHBASE_API_KEY" && !value.trim().is_empty())
+    {
         names.push("STASHBASE_API_KEY".to_owned());
         names.sort();
     }
     names
 }
 
+fn home_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
+}
+
 pub fn find_exposure(cwd: &Path) -> Exposure {
-    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
+    let home = home_dir();
     Exposure {
-        project_files: project_files(cwd, home.as_deref()),
+        project_files: project_files(cwd, "", home.as_deref()),
         home: home.as_deref().map(home_findings).unwrap_or_default(),
-        shell_variables: shell_variables(),
+        shell_variables: shell_variables(None),
     }
+}
+
+type ReadBlocker = Box<dyn Fn(&Path) -> bool>;
+
+/// Decides whether a profile's `deny_read` blocks a file under `root`, the
+/// way its sandbox does. The macOS sandbox matches patterns on every access;
+/// the others only block what a search finds when the run starts.
+fn read_blocker(profile: &AgentProfile, cwd: &Path, root: Option<&Path>) -> Result<ReadBlocker> {
+    let entries = &profile.filesystem.deny_read;
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if profile.sandbox.backend == SandboxBackend::Native && cfg!(target_os = "macos") {
+        let rules = parse_fs_rules(entries, cwd).map_err(anyhow::Error::msg)?;
+        return Ok(Box::new(move |path| {
+            // A pattern that matches a folder blocks everything in it.
+            [path.to_path_buf(), real(path)].iter().any(|path| {
+                path.ancestors()
+                    .any(|path| rules.iter().any(|rule| rule.matches(path)))
+            })
+        }));
+    }
+    let denied = expand_policy_entries(entries, cwd, root).map_err(anyhow::Error::msg)?;
+    Ok(Box::new(move |path| {
+        let path = real(path);
+        denied
+            .iter()
+            .any(|denied| path.starts_with(real(Path::new(denied))))
+    }))
+}
+
+/// What the profile was checked against, printed before what it leaves open.
+#[derive(Debug, Serialize)]
+struct ProfileCheck {
+    profile: String,
+    source: String,
+    sandbox: &'static str,
+    files_found: usize,
+    files_blocked: usize,
+}
+
+/// Everything found in the folders an agent run with `profile` works in, and
+/// only the part the profile leaves readable.
+fn check_profile(
+    name: String,
+    source: String,
+    profile: &AgentProfile,
+    cwd: &Path,
+) -> Result<(ProfileCheck, Exposure)> {
+    let home = home_dir();
+    let docker = profile.sandbox.backend == SandboxBackend::Docker;
+    let extra = resolve_extra_paths(&profile.workspace.extra_paths, cwd, home.as_deref())
+        .map_err(anyhow::Error::msg)?;
+    let mut roots = vec![(cwd.to_path_buf(), String::new())];
+    for folder in extra.paths {
+        let shown = match home
+            .as_deref()
+            .and_then(|home| folder.path.strip_prefix(home).ok())
+        {
+            Some(relative) => format!("~/{}/", relative.display()),
+            None => format!("{}/", folder.path.display()),
+        };
+        roots.push((folder.path, shown));
+    }
+
+    let mut files_found = 0;
+    let mut readable = Vec::new();
+    for (root, shown) in &roots {
+        let files = project_files(root, shown, home.as_deref());
+        files_found += files.len();
+        if files.is_empty() {
+            continue;
+        }
+        let blocked = read_blocker(profile, cwd, docker.then_some(root.as_path()))?;
+        readable.extend(files.into_iter().filter(|file| !blocked(&file.absolute)));
+    }
+    let mut home_files = home.as_deref().map(home_findings).unwrap_or_default();
+    files_found += home_files.len();
+    if docker {
+        // Not mounted, and `extra_paths` refuses credential folders.
+        home_files.clear();
+    } else {
+        let blocked = read_blocker(profile, cwd, None)?;
+        // Every run hides Stashbase's own key.
+        home_files.retain(|finding| {
+            finding.name != "Stashbase" && !finding.files.iter().all(|file| blocked(file))
+        });
+    }
+    let exposure = Exposure {
+        project_files: readable,
+        home: home_files,
+        shell_variables: if docker {
+            Vec::new()
+        } else {
+            shell_variables(Some(profile))
+        },
+    };
+    Ok((
+        ProfileCheck {
+            profile: name,
+            source,
+            sandbox: if docker { "docker" } else { "native" },
+            files_found,
+            files_blocked: files_found - exposure.file_count(),
+        },
+        exposure,
+    ))
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-fn print_exposure(exposure: &Exposure) {
-    println!("An agent you start here without a sandbox can read:\n");
+/// Totals without names, so they can be shared.
+fn print_totals(exposure: &Exposure) {
+    let files = &exposure.project_files;
+    if !files.is_empty() {
+        let secrets = files.iter().filter_map(|file| file.likely_secrets).sum();
+        println!(
+            "  {} in {}",
+            plural(secrets, "likely secret", "likely secrets"),
+            plural(files.len(), ".env file", ".env files")
+        );
+        let production = files.iter().filter(|file| file.production).count();
+        if production > 0 {
+            println!(
+                "  {} like production",
+                plural(production, "file looks", "files look")
+            );
+        }
+    }
+    if !exposure.home.is_empty() {
+        println!(
+            "  {} in your home folder",
+            plural(exposure.home.len(), "login or key", "logins or keys")
+        );
+    }
+    if !exposure.shell_variables.is_empty() {
+        println!(
+            "  {} in your shell",
+            plural(
+                exposure.shell_variables.len(),
+                "likely secret",
+                "likely secrets"
+            )
+        );
+    }
+}
+
+fn print_details(exposure: &Exposure) {
     if !exposure.project_files.is_empty() {
-        println!("  This project");
+        println!("\nProject files");
         for file in &exposure.project_files {
             let count = match file.likely_secrets {
                 Some(count) => plural(count, "likely secret", "likely secrets"),
                 None => "could not be parsed".to_owned(),
             };
-            println!("    {}  ({count})", file.path);
+            let production = if file.production { ", production" } else { "" };
+            println!("  {}  ({count}{production})", file.path);
         }
     }
     if !exposure.home.is_empty() {
-        println!("  Your home folder");
+        println!("\nYour home folder");
         for finding in &exposure.home {
-            println!("    {}  ({})", finding.path, finding.name);
+            println!("  {}  ({})", finding.path, finding.name);
         }
     }
     if !exposure.shell_variables.is_empty() {
-        println!("  Your shell");
-        println!("    {}", exposure.shell_variables.join(", "));
+        println!("\nYour shell");
+        println!("  {}", exposure.shell_variables.join(", "));
     }
-    println!();
 }
 
-pub fn handle_agent_check_command(silent: bool, json: bool) -> Result<()> {
+fn print_scope(exposure: &Exposure) {
+    println!();
+    if exposure.project_files.len() > 1 {
+        println!("A secret that is in several files is counted in each.");
+    }
+    println!(
+        "Checked common places only, not the whole disk or your system keychain. Nothing left \
+         this machine."
+    );
+}
+
+#[derive(Serialize)]
+struct ProfileReport<'a> {
+    #[serde(flatten)]
+    check: &'a ProfileCheck,
+    still_readable: &'a Exposure,
+}
+
+fn handle_profile_check(command: AgentCheckCommand, cwd: &Path, json: bool) -> Result<()> {
+    let (name, loaded) = match (&command.policy_file, &command.profile) {
+        (Some(path), _) => (
+            path.file_stem()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+            config::get_explicit_agent_profile(path)?,
+        ),
+        (None, name) => {
+            let name = name.clone().context("--profile is required")?;
+            let selected = config::select_agent_profile(&name, command.profile_source)?
+                .ok_or_else(|| {
+                    profile_not_found_error(&name, source_label(command.profile_source), json)
+                })?;
+            (name, selected.loaded)
+        }
+    };
+    ensure_profile_is_valid(&loaded.profile)?;
+    let (check, readable) = check_profile(name, loaded.source, &loaded.profile, cwd)?;
+    if json {
+        let report = ProfileReport {
+            check: &check,
+            still_readable: &readable,
+        };
+        println!("{}", get_formatted_json_string(&report, true)?);
+        return Ok(());
+    }
+    if command.summary {
+        println!(
+            "This profile blocks {} of {} credential files.",
+            check.files_blocked, check.files_found
+        );
+    } else {
+        println!(
+            "Profile {} ({}, {} sandbox) blocks {} of {} credential files.",
+            check.profile, check.source, check.sandbox, check.files_blocked, check.files_found
+        );
+    }
+    if readable.is_empty() {
+        println!("The agent can read none of the credentials found.");
+    } else {
+        println!("\nThe agent can still read:");
+        print_totals(&readable);
+        if !command.summary {
+            print_details(&readable);
+        }
+    }
+    print_scope(&readable);
+    Ok(())
+}
+
+/// Profiles usable here, repository ones first. Errors are left to the
+/// commands that load a profile.
+fn profile_names() -> Vec<String> {
+    let mut names = Vec::new();
+    for (name, _) in config::get_directory_agent_profiles()
+        .unwrap_or_default()
+        .into_iter()
+        .chain(config::get_global_agent_profiles().unwrap_or_default())
+    {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+pub fn handle_agent_check_command(
+    command: AgentCheckCommand,
+    silent: bool,
+    json: bool,
+) -> Result<()> {
     if cfg!(windows) {
         anyhow::bail!("`agent check` supports macOS and Linux only for now.");
     }
-    let exposure = find_exposure(&std::env::current_dir()?);
+    let cwd = std::env::current_dir()?;
+    if command.profile.is_some() || command.policy_file.is_some() {
+        return handle_profile_check(command, &cwd, json);
+    }
+    let exposure = find_exposure(&cwd);
     if json {
         println!("{}", get_formatted_json_string(&exposure, true)?);
         return Ok(());
     }
-    const SCOPE: &str = "Checked common places only, not the whole disk or your system keychain. \
-                         Nothing left this machine.";
     if exposure.is_empty() {
-        println!("Found no credentials an agent could read.\n{SCOPE}");
+        println!("Found no credentials an agent could read.");
+        print_scope(&exposure);
         return Ok(());
     }
-    print_exposure(&exposure);
-    println!("{SCOPE}\n");
+    println!("An agent started here without a sandbox can read:");
+    print_totals(&exposure);
+    if !command.summary {
+        print_details(&exposure);
+    }
+    print_scope(&exposure);
+    if command.summary {
+        return Ok(());
+    }
+    println!();
 
-    let files = exposure.deny_read();
+    let profiles = profile_names();
+    if !profiles.is_empty() {
+        println!("See what a profile still leaves readable:");
+        for name in profiles {
+            println!("  stashbase agent check --profile {name}");
+        }
+        return Ok(());
+    }
     if crate::handlers::run::docker_sandbox::docker_binary_available() {
         println!(
             "A profile can block these files. In its Docker sandbox, your home folder and shell \
@@ -376,7 +679,7 @@ pub fn handle_agent_check_command(silent: bool, json: bool) -> Result<()> {
         );
     }
     let interactive = !silent && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    if !interactive || files.is_empty() {
+    if !interactive || exposure.file_count() == 0 {
         println!("Create one: stashbase agent init");
         return Ok(());
     }

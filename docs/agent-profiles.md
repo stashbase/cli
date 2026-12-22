@@ -29,7 +29,7 @@ The agent can reach only: api.anthropic.com, platform.claude.com, api.github.com
 ? Other hosts to allow (comma-separated, empty for none) ›
 ? Sandbox › Native (built-in OS sandbox)
 Untick a file a tool needs, e.g. ~/.npmrc for private packages. Unless you untick everything, the agent can't write to .git either.
-? Files to hide from the agent › ~/.ssh, ~/.aws, .env, ~/.npmrc, **/.env.local
+? Files to hide from the agent › ~/.ssh, ~/.aws, .env, ~/.npmrc, apps/api/.env.local
 ? Save the profile › In this repository (.stashbase/agents)
 ? Profile name › claude
 ? Save this profile? › yes
@@ -46,10 +46,14 @@ The list of files to hide always has `~/.ssh`, `~/.aws` and `.env`, plus any cre
 ### See What an Agent Can Read
 
 ```bash
-stashbase agent check          # add --json for scripts
+stashbase agent check                     # without a sandbox
+stashbase agent check --profile coding    # what this profile still leaves readable
+stashbase agent check --summary           # totals only, safe to share
 ```
 
-Run it in a project to see which credentials a coding agent started there without a sandbox could read: `.env` files, credential files in your home directory (SSH, AWS, npm, GitHub CLI and similar) and secrets in shell variables. It prints names and counts, never values, needs no account, and sends nothing. It then offers to create a profile that blocks the files. It checks known places only, not the whole disk or your system keychain, and runs on macOS and Linux.
+Run it in a project to see which credentials a coding agent started there without a sandbox could read: `.env` files, credential files in your home directory (SSH, AWS, npm, GitHub CLI and similar) and secrets in shell variables. It prints names and counts, never values, needs no account, and sends nothing. Add `--json` for scripts. If you have no profile yet, it offers to create one that blocks the files.
+
+With `--profile` it applies the profile's `deny_read` rules the way its sandbox would, also looks in the profile's `extra_paths`, and lists what is left. It checks known places only, not the whole disk or your system keychain, and runs on macOS and Linux.
 
 ### Starter Template
 

@@ -450,10 +450,6 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
             files.push(entry);
         }
     }
-    // Covered by the pattern; two entries would make unticking one do nothing.
-    if files.iter().any(|entry| entry == "**/.env") {
-        files.retain(|entry| entry != ".env");
-    }
     if partial.docker {
         println!("Your home folder isn't mounted in Docker; blocking ~/ files covers native runs.");
     }

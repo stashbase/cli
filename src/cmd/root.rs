@@ -133,7 +133,7 @@ impl EntityType {
             }) => false,
             // Reads local files only.
             EntityType::Agent(AgentCommand {
-                subcommand: AgentSubcommand::Check,
+                subcommand: AgentSubcommand::Check(_),
             }) => false,
             // Local git only.
             EntityType::Agent(AgentCommand {
