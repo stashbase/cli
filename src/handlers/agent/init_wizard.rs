@@ -8,15 +8,17 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use dialoguer::{theme::ColorfulTheme, Confirm, Input, Select};
+use dialoguer::{theme::ColorfulTheme, Confirm, Input, MultiSelect, Select};
 use toml::{Table, Value};
 
-use crate::{handlers::agent::validate::ensure_profile_is_valid, models::agent::AgentProfile};
+use crate::{
+    handlers::agent::{mcp::McpMultiSelectTheme, validate::ensure_profile_is_valid},
+    models::agent::AgentProfile,
+};
 
 const READ_METHODS: &[&str] = &["GET", "HEAD"];
 const WRITE_METHODS: &[&str] = &["POST", "PUT", "PATCH", "DELETE"];
 const PROTECTED_READ: &[&str] = &["~/.ssh", "~/.aws", ".env"];
-const PROTECTED_WRITE: &[&str] = &["~/.ssh", "~/.aws", ".git"];
 const DOCS_URL: &str = "https://stashbase.dev/docs/agent-profiles";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,11 +119,24 @@ pub struct WizardAnswers {
     pub agent: CodingAgent,
     pub credentials: CredentialSource,
     pub extra_hosts: Vec<String>,
-    pub protect_files: bool,
+    /// Files the agent can't read. When empty, nothing is write-protected
+    /// either.
+    pub deny_read: Vec<String>,
     pub docker: bool,
 }
 
 impl WizardAnswers {
+    /// The blocked home files, which the agent has no reason to change
+    /// either, and the repository's git data.
+    fn deny_write(&self) -> Vec<String> {
+        self.deny_read
+            .iter()
+            .filter(|entry| entry.starts_with("~/"))
+            .cloned()
+            .chain([".git".to_owned()])
+            .collect()
+    }
+
     /// Every host the agent may reach: its own, each credential's, then extras.
     pub fn egress_hosts(&self) -> Vec<String> {
         let mut hosts = self.agent.default_hosts();
@@ -150,10 +165,10 @@ pub fn render_profile(answers: &WizardAnswers) -> Result<String> {
         root.insert("allow_network_listeners".into(), Value::Boolean(true));
     }
 
-    if answers.protect_files {
+    if !answers.deny_read.is_empty() {
         let mut filesystem = Table::new();
-        filesystem.insert("deny_read".into(), strs(PROTECTED_READ));
-        filesystem.insert("deny_write".into(), strs(PROTECTED_WRITE));
+        filesystem.insert("deny_read".into(), strings(answers.deny_read.clone()));
+        filesystem.insert("deny_write".into(), strings(answers.deny_write()));
         root.insert("filesystem".into(), Value::Table(filesystem));
     }
 
@@ -214,7 +229,7 @@ pub fn render_profile(answers: &WizardAnswers) -> Result<String> {
 /// is visible when the profile is opened. All stay inert until uncommented.
 fn optional_sections(answers: &WizardAnswers) -> String {
     let mut out = String::from("\n# --- Optional: uncomment and edit to extend this profile ---\n");
-    if !answers.protect_files {
+    if answers.deny_read.is_empty() {
         out.push_str(
             "\n# Protect sensitive files from agent reads and writes.\n\
              # [filesystem]\n\
@@ -276,6 +291,8 @@ pub struct WizardOutcome {
 pub struct WizardTargets<'a> {
     pub preset_global: bool,
     pub force: bool,
+    /// Credential files found on this machine, as `deny_read` entries.
+    pub found: Vec<String>,
     pub resolve: &'a dyn Fn(&str, bool) -> Result<PathBuf>,
     pub display: &'a dyn Fn(&Path, bool) -> String,
     pub validate_name: &'a dyn Fn(&str) -> Result<()>,
@@ -369,7 +386,7 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
         agent: agent.clone(),
         credentials,
         extra_hosts: Vec::new(),
-        protect_files: true,
+        deny_read: Vec::new(),
         docker: false,
     };
     let allowed = partial.egress_hosts();
@@ -424,15 +441,39 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
 
     // 5. Files. The same paths are written either way, so the profile stays
     // protected if a run switches it to native with `--docker-sandbox=false`.
-    let files_prompt = if partial.docker {
-        "Your home folder isn't mounted in Docker. Also block .env (read) and .git (write) in this repo?"
-    } else {
-        "Block the agent from ~/.ssh, ~/.aws, .env (read) and .git (write)?"
-    };
-    let Some(protect) = confirm(&theme, files_prompt, true)? else {
+    let mut files = PROTECTED_READ
+        .iter()
+        .map(|entry| entry.to_string())
+        .collect::<Vec<_>>();
+    for entry in targets.found {
+        if !files.contains(&entry) {
+            files.push(entry);
+        }
+    }
+    // Covered by the pattern; two entries would make unticking one do nothing.
+    if files.iter().any(|entry| entry == "**/.env") {
+        files.retain(|entry| entry != ".env");
+    }
+    if partial.docker {
+        println!("Your home folder isn't mounted in Docker; blocking ~/ files covers native runs.");
+    }
+    println!(
+        "Untick a file a tool needs, e.g. ~/.npmrc for private packages. Unless you untick \
+         everything, the agent can't write to .git either."
+    );
+    let Some(selected) = MultiSelect::with_theme(&McpMultiSelectTheme::default())
+        .with_prompt("Files to hide from the agent")
+        .items(&files)
+        .defaults(&vec![true; files.len()])
+        .interact_opt()
+        .context("Could not read the selection.")?
+    else {
         return Ok(None);
     };
-    partial.protect_files = protect;
+    partial.deny_read = selected
+        .into_iter()
+        .map(|index| files[index].clone())
+        .collect();
 
     // 6. Name and location, without silently replacing an existing profile.
     let global = if targets.preset_global {
@@ -569,14 +610,12 @@ fn print_summary(answers: &WizardAnswers, path: &str) {
     );
     println!(
         "  Files:       {}",
-        if answers.protect_files && answers.docker {
-            ".env, .git protected (home folder not mounted)"
-        } else if answers.protect_files {
-            "~/.ssh, ~/.aws, .env, .git protected"
+        if !answers.deny_read.is_empty() {
+            format!("{} hidden; .git read-only", answers.deny_read.join(", "))
         } else if answers.docker {
-            "home folder not mounted; repo files unprotected"
+            "home folder not mounted; repo files unprotected".to_owned()
         } else {
-            "no extra protection"
+            "no extra protection".to_owned()
         }
     );
     println!("  MCP, hooks:  off");
@@ -637,7 +676,10 @@ mod tests {
             agent: CodingAgent::ClaudeCode,
             credentials,
             extra_hosts: vec![],
-            protect_files: true,
+            deny_read: PROTECTED_READ
+                .iter()
+                .map(|entry| entry.to_string())
+                .collect(),
             docker: false,
         }
     }
@@ -790,7 +832,7 @@ mod tests {
     fn unprotected_other_agent_has_no_hosts() {
         let mut a = answers(CredentialSource::None);
         a.agent = CodingAgent::Other("aider".into());
-        a.protect_files = false;
+        a.deny_read.clear();
         let profile = parse(&render_profile(&a).unwrap());
         assert!(profile.egress_hosts.unwrap().is_empty());
         assert!(profile.filesystem.deny_read.is_empty());

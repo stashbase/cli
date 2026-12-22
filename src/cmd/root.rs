@@ -131,6 +131,10 @@ impl EntityType {
             EntityType::Agent(AgentCommand {
                 subcommand: AgentSubcommand::Allow(_),
             }) => false,
+            // Reads local files only.
+            EntityType::Agent(AgentCommand {
+                subcommand: AgentSubcommand::Check,
+            }) => false,
             // Local git only.
             EntityType::Agent(AgentCommand {
                 subcommand: AgentSubcommand::Worktrees { .. },

@@ -114,6 +114,12 @@ fn run_interactive(global: bool, force: bool, json: bool) -> Result<()> {
     let outcome = run_wizard(WizardTargets {
         preset_global: global,
         force,
+        found: if cfg!(windows) {
+            // Profile patterns aren't supported there.
+            Vec::new()
+        } else {
+            super::check::find_exposure(&std::env::current_dir()?).deny_read()
+        },
         resolve: &profile_path,
         display: &shown_path,
         validate_name: &validate_profile_name,

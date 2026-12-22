@@ -810,6 +810,10 @@ pub async fn handle_cli(args: Cli) -> Exit {
                 AgentSubcommand::Hooks(command) => {
                     handle_agent_hooks_commands(command, api_key).await.into_exit()
                 }
+                AgentSubcommand::Check => {
+                    crate::handlers::agent::check::handle_agent_check_command(silent, raw_output)
+                        .into_exit()
+                }
                 AgentSubcommand::Init(agent_init) => {
                     handle_agent_init_command(agent_init, silent, raw_output).into_exit()
                 }
