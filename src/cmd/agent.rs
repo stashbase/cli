@@ -17,6 +17,8 @@ pub enum AgentSubcommand {
     Hooks(AgentHooksCommand),
     /// Create an agent profile interactively, or a safe starter template with a name
     Init(AgentInitCommand),
+    /// Show which credentials a coding agent started here could read
+    Check(AgentCheckCommand),
     /// Run an agent through the Stashbase Agent Proxy
     Run(AgentRunCommand),
     /// List active agent sessions
@@ -106,6 +108,25 @@ pub struct AgentWorktreesMergeCommand {
     /// Keep the agent's worktree and branch after merging
     #[arg(long)]
     pub keep: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentCheckCommand {
+    /// Show only what this profile leaves readable
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Where to load the agent profile from
+    #[arg(long, value_enum, default_value = "auto")]
+    pub profile_source: AgentProfileSource,
+
+    /// Explicit direct profile file; bypasses global and directory lookup
+    #[arg(long, conflicts_with_all = ["profile", "profile_source"])]
+    pub policy_file: Option<PathBuf>,
+
+    /// Print totals only, without file or variable names
+    #[arg(long)]
+    pub summary: bool,
 }
 
 #[derive(Debug, Args)]

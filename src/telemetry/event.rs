@@ -59,7 +59,8 @@ impl TrackedCommand {
             EntityType::Agent(AgentCommand { subcommand }) => match subcommand {
                 AgentSubcommand::Init(_) => Some(Self::AgentInit),
                 AgentSubcommand::Run(_) => Some(Self::AgentRun),
-                AgentSubcommand::Doctor(_)
+                AgentSubcommand::Check(_)
+                | AgentSubcommand::Doctor(_)
                 | AgentSubcommand::Validate(_)
                 | AgentSubcommand::Explain(_)
                 | AgentSubcommand::Policy(_)
