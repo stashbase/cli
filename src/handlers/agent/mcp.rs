@@ -1462,6 +1462,11 @@ async fn inspection_binding_policy(
             .context(format!(
                 "MCP binding '{name}' was not found in the configured project/environment"
             ))?
+    } else if api_key.is_none()
+        && profile.secrets.project.is_some()
+        && profile.secrets.environment.is_some()
+    {
+        bail!(InputValidationError::MissingApiKey.format_error_output(json_format)?)
     } else {
         return Err(anyhow::anyhow!(format!(
             "MCP binding '{name}' is not available from any configured source"

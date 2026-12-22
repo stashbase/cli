@@ -621,6 +621,9 @@ pub async fn handle_cli(args: Cli) -> Exit {
         }
 
         // Local commands such as `agent logs` do not need Stashbase authentication.
+        // Those that use a key only when there is one get `optional_api_key`.
+        let agent_api_key = api_key.clone();
+        let optional_api_key = agent_api_key.as_deref();
         let api_key = api_key.unwrap_or_default();
 
         let result: anyhow::Result<Exit> = match args.entity_type {
@@ -825,7 +828,10 @@ pub async fn handle_cli(args: Cli) -> Exit {
                     command: crate::cmd::agent::AgentSessionsSubcommand::List(command),
                 } => {
                     crate::handlers::agent::sessions::handle_sessions(
-                        command, &api_key, raw_output, silent,
+                        command,
+                        optional_api_key,
+                        raw_output,
+                        silent,
                     )
                     .await
                     .into_exit()
@@ -834,7 +840,10 @@ pub async fn handle_cli(args: Cli) -> Exit {
                     command: crate::cmd::agent::AgentSessionsSubcommand::Revoke(command),
                 } => {
                     crate::handlers::agent::sessions::handle_revoke(
-                        command, &api_key, raw_output, silent,
+                        command,
+                        optional_api_key,
+                        raw_output,
+                        silent,
                     )
                     .await
                     .into_exit()
@@ -915,10 +924,10 @@ pub async fn handle_cli(args: Cli) -> Exit {
                 }
                 AgentSubcommand::Mcp(agent_mcp) => match agent_mcp.subcommand {
                     crate::cmd::agent::AgentMcpSubcommand::Tools(command) => {
-                        handle_agent_mcp_tools_command(command, Some(api_key.as_str()), raw_output, silent).await.into_exit()
+                        handle_agent_mcp_tools_command(command, optional_api_key, raw_output, silent).await.into_exit()
                     }
                     crate::cmd::agent::AgentMcpSubcommand::Configure(command) => {
-                        handle_agent_mcp_configure_command(command, Some(api_key.as_str()), silent).await.into_exit()
+                        handle_agent_mcp_configure_command(command, optional_api_key, silent).await.into_exit()
                     }
                     crate::cmd::agent::AgentMcpSubcommand::Check(command) => {
                         match crate::handlers::agent::mcp::handle_agent_mcp_check_command(
@@ -938,7 +947,7 @@ pub async fn handle_cli(args: Cli) -> Exit {
                         match crate::handlers::agent::mcp::handle_agent_mcp_verify_command(
                             command,
                             raw_output,
-                            Some(api_key.as_str()),
+                            optional_api_key,
                             silent,
                         )
                         .await
@@ -949,7 +958,7 @@ pub async fn handle_cli(args: Cli) -> Exit {
                     }
                 },
                 AgentSubcommand::McpTools(agent_mcp) => {
-                    handle_agent_mcp_tools_command(agent_mcp, Some(api_key.as_str()), raw_output, silent).await.into_exit()
+                    handle_agent_mcp_tools_command(agent_mcp, optional_api_key, raw_output, silent).await.into_exit()
                 }
                 AgentSubcommand::McpCheck(agent_mcp) => {
                     match crate::handlers::agent::mcp::handle_agent_mcp_check_command(

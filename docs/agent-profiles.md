@@ -521,6 +521,8 @@ stashbase agent sessions list
 stashbase agent sessions revoke <session-id>
 ```
 
+Without a Stashbase account, both work on local sessions only.
+
 ## Personal Credentials
 
 Personal credentials are account-specific secrets available only in remote sessions. They are never fetched, printed, or stored locally.

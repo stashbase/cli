@@ -1086,12 +1086,12 @@ mod tests {
             "--local",
         ])
         .unwrap();
-        let remote_revoke =
+        let revoke_by_id =
             Cli::try_parse_from(["stashbase", "agent", "sessions", "revoke", "ags_test"]).unwrap();
         assert!(!local.entity_type.requires_api_key());
         assert!(remote.entity_type.requires_api_key());
-        assert!(all.entity_type.requires_api_key());
+        assert!(!all.entity_type.requires_api_key());
         assert!(!local_revoke.entity_type.requires_api_key());
-        assert!(remote_revoke.entity_type.requires_api_key());
+        assert!(!revoke_by_id.entity_type.requires_api_key());
     }
 }

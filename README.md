@@ -461,7 +461,7 @@ stashbase agent sessions revoke --all --local
 stashbase agent sessions revoke --all --remote
 ```
 
-Local revocation stops the local proxy process. Remote revocation ends the logical session, including rotated tokens. Bulk revocation requires either `--local` or `--remote` and prompts for confirmation; use `--silent` to skip it.
+Without a Stashbase account, these work on local sessions only. Local revocation stops the local proxy process. Remote revocation ends the logical session, including rotated tokens. Bulk revocation requires either `--local` or `--remote` and prompts for confirmation; use `--silent` to skip it.
 
 ## Threat Model and Security Boundary
 

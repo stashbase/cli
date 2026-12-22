@@ -3,7 +3,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crate::cmd::scans::{ScanCommands, ScanConfigSubcommand, ScanSubcommand};
 
 use super::{
-    agent::{AgentCommand, AgentSessionsSubcommand, AgentSubcommand},
+    agent::{AgentCommand, AgentMcpSubcommand, AgentSessionsSubcommand, AgentSubcommand},
     config::ConfigCommand,
     doctor::DoctorCommand,
     environments::EnvironmentCommands,
@@ -171,13 +171,29 @@ impl EntityType {
                     AgentSubcommand::Sessions {
                         command: AgentSessionsSubcommand::List(command),
                     },
-            }) => !command.local,
+            }) => command.remote,
             EntityType::Agent(AgentCommand {
                 subcommand:
                     AgentSubcommand::Sessions {
                         command: AgentSessionsSubcommand::Revoke(command),
                     },
-            }) => !command.local,
+            }) => command.remote,
+            // The profile decides: a key is needed only when the server's
+            // credential is stored in Stashbase, which the handler reports.
+            EntityType::Agent(AgentCommand {
+                subcommand: AgentSubcommand::Mcp(command),
+            }) => match &command.subcommand {
+                AgentMcpSubcommand::Check(_) | AgentMcpSubcommand::Connect(_) => false,
+                AgentMcpSubcommand::Tools(command) => command.remote,
+                AgentMcpSubcommand::Configure(command) => command.remote,
+                AgentMcpSubcommand::Verify(command) => command.remote,
+            },
+            EntityType::Agent(AgentCommand {
+                subcommand: AgentSubcommand::McpTools(command),
+            }) => command.remote,
+            EntityType::Agent(AgentCommand {
+                subcommand: AgentSubcommand::McpCheck(_),
+            }) => false,
             EntityType::Agent(AgentCommand {
                 subcommand: AgentSubcommand::Hooks(command),
             }) => !matches!(
