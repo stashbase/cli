@@ -1,8 +1,9 @@
-# Stashbase CLI
-
-<p align="center">
-  <img src="docs/assets/readme-hero.png" alt="Stashbase: the safe way to let coding agents run. An agent session sees only a credential placeholder; the audit log shows the token injected for api.github.com, blocked for other hosts, and a read of .env denied." width="100%">
-</p>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/stashbase-lockup-white.svg">
+    <img src="docs/assets/stashbase-lockup-black.svg" alt="Stashbase" width="280">
+  </picture>
+</h1>
 
 <p align="center">
   <a href="https://github.com/stashbase/cli/releases/latest"><img src="https://img.shields.io/github/v/release/stashbase/cli?style=flat-square&labelColor=0a0a0a&color=262626&label=release" alt="Latest release"></a>
@@ -17,7 +18,9 @@
   <a href="https://github.com/stashbase/cli/releases">Releases</a>
 </p>
 
-Run Claude Code, Codex, Cursor, and other coding agents in a sandbox with access rules for files, APIs, MCP tools, and dependencies. Agents get placeholders instead of credentials; the Agent Proxy swaps in the real value only for the destinations you approve, and audit-logs every decision.
+Run Claude Code, Codex, Cursor, and other coding agents on their own, without losing control. Run them in a sandbox on your laptop, [your own server](#a-machine-you-reach-over-ssh), or [in the cloud](#cloud-sandboxes), with one profile that sets the rules for files, APIs, MCP tools, and dependencies.
+
+Agents use your credentials without ever seeing them: they get placeholders, and the Agent Proxy swaps in the real value only for the destinations you approve and audit-logs every decision.
 
 ## Install
 
