@@ -1,7 +1,7 @@
 use std::{
     fs::{self, OpenOptions},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -145,7 +145,67 @@ impl LocalAgentSessionGuard {
 impl Drop for LocalAgentSessionGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(allowed_hosts_path(&self.0));
     }
+}
+
+/// The hosts the user allowed while the session was running, kept apart from
+/// the session file: the proxy treats an unreadable session file as revoked.
+fn allowed_hosts_path(session_path: &Path) -> PathBuf {
+    session_path.with_extension("allowed")
+}
+
+/// The hosts allowed during the session at `session_path`. A missing or
+/// unreadable file allows nothing.
+pub fn session_allowed_hosts(session_path: &Path) -> Vec<String> {
+    fs::read(allowed_hosts_path(session_path))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Only reads: unlike `list_local_sessions` it never removes the file, whose
+/// absence would cut off a run that is still going.
+pub fn is_local_session_running(session_id: &str) -> Result<bool> {
+    let path = session_directory()?.join(format!("{session_id}.json"));
+    Ok(fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<LocalAgentSession>(&bytes).ok())
+        .is_some_and(|session| {
+            !session.revoked
+                && process_start_time(session.process_id)
+                    .is_ok_and(|started| started == session.process_started_at)
+        }))
+}
+
+/// Lets a running session reach `hosts` until it ends.
+pub fn allow_hosts_in_session(session_id: &str, hosts: &[&str]) -> Result<()> {
+    if !is_local_session_running(session_id)? {
+        anyhow::bail!("Session {session_id} is no longer running.");
+    }
+    let session_path = session_directory()?.join(format!("{session_id}.json"));
+    let mut allowed = session_allowed_hosts(&session_path);
+    for host in hosts {
+        if !allowed.iter().any(|listed| listed == host) {
+            allowed.push((*host).to_owned());
+        }
+    }
+    // Renamed into place, so the proxy never reads a half-written list.
+    let path = allowed_hosts_path(&session_path);
+    let temporary = path.with_extension(format!("allowed-{}", std::process::id()));
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    file.write_all(&serde_json::to_vec(&allowed)?)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, &path)?;
+    Ok(())
 }
 
 pub fn list_local_sessions() -> Result<Vec<LocalAgentSession>> {
@@ -178,6 +238,7 @@ pub fn list_local_sessions() -> Result<Vec<LocalAgentSession>> {
             }
         } else {
             let _ = fs::remove_file(entry.path());
+            let _ = fs::remove_file(allowed_hosts_path(&entry.path()));
         }
     }
     sessions.sort_by(|a, b| a.started_at.cmp(&b.started_at));

@@ -491,7 +491,9 @@ stashbase agent allow                     # the most recent run (or --session <i
 stashbase agent allow <event-id>          # one block, e.g. from agent logs
 ```
 
-It reads the run's blocks from the audit log and lets you pick blocked hosts to add to `egress_hosts` in the profile the run used. It shows the change and asks first (`--yes` skips the prompt); the change applies from the next run. Hosts in `deny_hosts` are left alone. Other blocks (credential rules, MCP tools, filesystem) are listed with what decided them, to edit by hand; `stashbase agent explain` shows which rule applies.
+It reads the run's blocks from the audit log and lets you pick blocked hosts to add to `egress_hosts` in the profile the run used. It shows the change and asks first (`--yes` skips the prompt). Hosts in `deny_hosts` are left alone. Other blocks (credential rules, MCP tools, filesystem) are listed with what decided them, to edit by hand; `stashbase agent explain` shows which rule applies.
+
+You don't have to stop the agent. While a local run is still going, run `stashbase agent allow` in another terminal and choose whether to allow the hosts for this run only or save them to the profile too. Either way the agent can retry right away. `--this-run` picks the first option without asking. Hosts allowed this way get no credentials, `deny_hosts` still wins, and the audit log records each one as `host_allowed_by_user`. If the run has ended, the change applies from the next run. Remote sessions (`--remote`) can't be changed while they run.
 
 The agent itself gets a 403 whose `hint` says the block is profile policy and to ask you, so it doesn't keep retrying. Its `id` and `details.session_id` name the block and the run.
 

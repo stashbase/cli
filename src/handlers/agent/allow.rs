@@ -15,6 +15,7 @@ use crate::{
     cmd::agent::AgentAllowCommand,
     handlers::{
         agent::policy::configured_host_matches,
+        agent::sessions::{allow_hosts_in_session, is_local_session_running},
         agent::validate::ensure_profile_is_valid,
         run::proxy::{read_local_proxy_audit_logs, ProxyAuditLogEvent, ProxyAuditLogFilter},
     },
@@ -318,7 +319,10 @@ struct AllowReport {
     session_id: String,
     profile_file: String,
     blocked: Vec<AllowReportEntry>,
+    /// The profile was changed.
     applied: bool,
+    /// The running session can reach the hosts now.
+    applied_to_run: bool,
 }
 
 #[derive(Serialize)]
@@ -454,7 +458,7 @@ pub fn handle_agent_allow_command(
         .iter()
         .map(|index| fixable[*index].0.event.event_id.as_str())
         .collect::<Vec<_>>();
-    let report = |applied: bool| AllowReport {
+    let report = |applied: bool, applied_to_run: bool| AllowReport {
         session_id: session_id.clone(),
         profile_file: path.display().to_string(),
         blocked: decided
@@ -469,10 +473,14 @@ pub fn handle_agent_allow_command(
             })
             .collect(),
         applied,
+        applied_to_run,
     };
     if fixable.is_empty() {
         if json {
-            println!("{}", get_formatted_json_string(&report(false), true)?);
+            println!(
+                "{}",
+                get_formatted_json_string(&report(false, false), true)?
+            );
         } else {
             println!("No blocked hosts to add to egress_hosts.");
         }
@@ -480,7 +488,10 @@ pub fn handle_agent_allow_command(
     }
     if selected.is_empty() {
         if json {
-            println!("{}", get_formatted_json_string(&report(false), true)?);
+            println!(
+                "{}",
+                get_formatted_json_string(&report(false, false), true)?
+            );
         } else if interactive {
             println!("Nothing selected; the profile was not changed.");
         }
@@ -491,9 +502,43 @@ pub fn handle_agent_allow_command(
         .iter()
         .map(|index| fixable[*index].1)
         .collect::<Vec<_>>();
+    let running = is_local_session_running(&session_id)?;
+    if command.this_run && !running {
+        bail!("Session {session_id} is no longer running; leave out --this-run to change the profile.");
+    }
+    let this_run_only = command.this_run
+        || (running
+            && interactive
+            && !command.yes
+            && command.policy_file.is_none()
+            && match crate::utils::interaction::select(
+                &format!("Allow {} for", hosts.join(", ")),
+                vec![
+                    "This run only".to_owned(),
+                    "This run and later ones (save to the profile)".to_owned(),
+                ],
+            ) {
+                Some(choice) => choice == 0,
+                None => bail!("Nothing was allowed."),
+            });
+    if this_run_only {
+        allow_hosts_in_session(&session_id, &hosts)?;
+        if json {
+            println!("{}", get_formatted_json_string(&report(false, true), true)?);
+        } else {
+            println!(
+                "Allowed {} until the run ends. Tell the agent to retry.",
+                hosts.join(", ")
+            );
+        }
+        return Ok(());
+    }
     let updated = add_egress_hosts(&content, &hosts, &path)?;
     if json && !command.yes {
-        println!("{}", get_formatted_json_string(&report(false), true)?);
+        println!(
+            "{}",
+            get_formatted_json_string(&report(false, false), true)?
+        );
         return Ok(());
     }
     if !json {
@@ -516,8 +561,26 @@ pub fn handle_agent_allow_command(
     }
     fs::write(&path, &updated)
         .with_context(|| format!("Could not write agent profile '{}'.", path.display()))?;
+    // Another file than the run's own says nothing about this run.
+    let applied_to_run = running && command.policy_file.is_none();
+    if applied_to_run {
+        allow_hosts_in_session(&session_id, &hosts).with_context(|| {
+            format!(
+                "Updated {}, but could not change the running session",
+                path.display()
+            )
+        })?;
+    }
     if json {
-        println!("{}", get_formatted_json_string(&report(true), true)?);
+        println!(
+            "{}",
+            get_formatted_json_string(&report(true, applied_to_run), true)?
+        );
+    } else if applied_to_run {
+        println!(
+            "Updated {}. It also applies to the current run; tell the agent to retry.",
+            path.display()
+        );
     } else {
         println!(
             "Updated {}. The change applies from the next run.",
