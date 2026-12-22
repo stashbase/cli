@@ -128,6 +128,9 @@ impl EntityType {
             EntityType::Agent(AgentCommand {
                 subcommand: AgentSubcommand::Logs(_),
             }) => false,
+            EntityType::Agent(AgentCommand {
+                subcommand: AgentSubcommand::Allow(_),
+            }) => false,
             // Local git only.
             EntityType::Agent(AgentCommand {
                 subcommand: AgentSubcommand::Worktrees { .. },
