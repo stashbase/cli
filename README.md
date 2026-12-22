@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/stashbase-lockup-white.svg">
-    <img src="docs/assets/stashbase-lockup-black.svg" alt="Stashbase" width="280">
+    <img src="docs/assets/stashbase-lockup-black.svg" alt="Stashbase" width="220">
   </picture>
 </h1>
 
