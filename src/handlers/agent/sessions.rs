@@ -329,11 +329,14 @@ pub fn is_valid_agent_session_id(value: &str) -> bool {
     })
 }
 
+/// Holds one state file per running local session, next to `config.toml`.
+pub(crate) const SESSIONS_DIR: &str = "agent-sessions";
+
 fn session_directory() -> Result<PathBuf> {
     Ok(crate::config::config::get_config_path()?
         .parent()
         .context("Stashbase config path has no parent directory")?
-        .join("agent-sessions"))
+        .join(SESSIONS_DIR))
 }
 
 pub(crate) fn process_start_time(pid: u32) -> Result<String> {

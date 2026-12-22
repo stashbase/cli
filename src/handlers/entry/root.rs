@@ -234,9 +234,9 @@ fn is_toml_bare_key(value: &str) -> bool {
 }
 
 /// The paths an agent run never lets the agent write, so it can't change
-/// what its next run is allowed to do or rewrite the record of earlier runs:
-/// the global `config.toml`, `credentials.toml`, `agents/` profiles and
-/// `audit/` logs, the repository's
+/// what its next run is allowed to do, rewrite the record of earlier runs or
+/// undo its own revocation: the global `config.toml`, `credentials.toml`,
+/// `agents/` profiles, `audit/` logs and `agent-sessions/`, the repository's
 /// `.stashbase/agents/` profiles, and the profile file this run loaded
 /// (which may be anywhere with `--policy-file`). Missing paths are fine:
 /// the sandboxes skip them.
@@ -255,6 +255,9 @@ fn agent_config_protected_paths(
         // Local audit logs and stdio MCP server logs. Stashbase writes them
         // from outside the sandbox, so the agent can't forge or erase them.
         paths.push(dir.join("audit"));
+        // Running sessions' state: an agent that can write it could undo its
+        // own revocation.
+        paths.push(dir.join(crate::handlers::agent::sessions::SESSIONS_DIR));
     }
     paths.push(cwd.join(".stashbase").join("agents"));
     if let Some(profile) = profile_path {
@@ -3343,6 +3346,7 @@ arguments = { mode = "draft" }
         expected.extend([
             config.join("agents"),
             config.join("audit"),
+            config.join("agent-sessions"),
             repo.join(".stashbase").join("agents"),
             repo.join("policies/agent.toml"),
         ]);
