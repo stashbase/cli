@@ -2023,6 +2023,7 @@ async fn run_listener(
 ) {
     let mut revocation_check = tokio::time::interval(Duration::from_millis(50));
     let mut revoked = false;
+    let mut allowed_mid_run = HashSet::new();
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
@@ -2030,6 +2031,11 @@ async fn run_listener(
                 if state.is_revoked() {
                     state.connections.close_existing();
                     revoked = true;
+                }
+                for host in state.hosts_allowed_mid_run() {
+                    if allowed_mid_run.insert(host.clone()) {
+                        state.record_audit("host_allowed_by_user", Some(&host), None, None, None, None);
+                    }
                 }
             }
             accepted = listener.accept() => match accepted {
@@ -2358,9 +2364,9 @@ fn proxy_request(
         // Secret-rule hosts pass here even when absent from `egress_hosts`; the
         // check after placeholder resolution still requires that secret.
         if state.policy.egress_hosts_configured
-            && !host
-                .as_deref()
-                .is_some_and(|host| policy_allows_connect(&state.policy, host))
+            && !host.as_deref().is_some_and(|host| {
+                policy_allows_connect(&state.policy, host) || state.host_allowed_mid_run(host)
+            })
         {
             state.record_audit_with_request(
                 &request_id,
@@ -4151,6 +4157,25 @@ impl ProxyState {
             .is_some_and(|path| crate::handlers::agent::sessions::is_local_session_revoked(&path))
     }
 
+    /// Hosts the user allowed with `agent allow` since the run started.
+    fn hosts_allowed_mid_run(&self) -> Vec<String> {
+        self.revocation_path
+            .read()
+            .ok()
+            .and_then(|path| path.clone())
+            .map(|path| crate::handlers::agent::sessions::session_allowed_hosts(&path))
+            .unwrap_or_default()
+    }
+
+    /// Exact names only: the list comes from hosts the agent asked for, so a
+    /// name like `*.com` must not work as a pattern. Callers check
+    /// `deny_hosts` first.
+    fn host_allowed_mid_run(&self, host: &str) -> bool {
+        self.hosts_allowed_mid_run()
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(host))
+    }
+
     fn host_is_denied(&self, host: Option<&str>) -> bool {
         host.is_some_and(|host| policy_denies_host(&self.policy, host))
     }
@@ -4161,7 +4186,8 @@ impl ProxyState {
         };
         !policy_denies_host(&self.policy, host)
             && (!(self.policy.strict_deny || self.policy.egress_hosts_configured)
-                || policy_allows_connect(&self.policy, host))
+                || policy_allows_connect(&self.policy, host)
+                || self.host_allowed_mid_run(host))
     }
 
     /// Whether HTTPS to `host` must be decrypted: a credential or MCP rule
@@ -4190,7 +4216,8 @@ impl ProxyState {
         };
         !policy_denies_host(&self.policy, host)
             && (!(self.policy.strict_deny || self.policy.egress_hosts_configured)
-                || policy_allows_egress(&self.policy, host))
+                || policy_allows_egress(&self.policy, host)
+                || self.host_allowed_mid_run(host))
     }
 
     fn policy_denial_response(
@@ -4201,7 +4228,13 @@ impl ProxyState {
         host: Option<&str>,
     ) -> Response<ProxyBody> {
         let session_id = self.audit_log.as_ref().map(ProxyAuditLog::session_id);
-        let hint = denial_hint(&self.policy, host);
+        let hint = match denial_hint(&self.policy, host) {
+            // `agent allow` can lift only host blocks of local runs mid-run.
+            POLICY_DENIAL_HINT if code == "proxy.host_not_allowed" && self.remote.is_none() => {
+                HOST_DENIAL_HINT
+            }
+            hint => hint,
+        };
         Response::builder()
             .status(StatusCode::FORBIDDEN)
             .header(CONTENT_TYPE, "application/json")
@@ -4796,6 +4829,9 @@ impl CredentialDenial {
 /// working around the block. It deliberately doesn't name `stashbase agent
 /// allow`: an agent that can write its own profile shouldn't be told how.
 const POLICY_DENIAL_HINT: &str = "Blocked by the user's agent profile, not a network error. Ask the user to allow it; retrying will not help.";
+
+/// The `hint` for a blocked host the user can allow while the agent runs.
+const HOST_DENIAL_HINT: &str = "Blocked by the user's agent profile, not a network error. Ask the user to allow this host, and retry only after they say they have.";
 
 /// The `hint` when the host is in `deny_hosts`, which the user chose to block.
 const DENY_HOSTS_HINT: &str =

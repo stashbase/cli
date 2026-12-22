@@ -121,6 +121,10 @@ pub struct AgentAllowCommand {
     #[arg(long)]
     pub policy_file: Option<PathBuf>,
 
+    /// Allow the hosts only until the run ends, without changing the profile
+    #[arg(long, conflicts_with_all = ["yes", "policy_file"])]
+    pub this_run: bool,
+
     /// Save the change without prompting for confirmation
     #[arg(long)]
     pub yes: bool,
