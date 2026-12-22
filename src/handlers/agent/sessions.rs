@@ -514,16 +514,18 @@ mod tests {
 
 pub async fn handle_sessions(
     command: crate::cmd::agent::AgentSessionsCommand,
-    api_key: &str,
+    api_key: Option<&str>,
     json: bool,
     silent: bool,
 ) -> Result<()> {
-    let show_spinner = !silent && (command.remote || !command.local);
+    // Without an API key there are only local sessions to show; `--remote`
+    // is refused before this point.
+    let remote_key = api_key.filter(|_| !command.local);
+    let show_spinner = !silent && remote_key.is_some();
     let spinner = show_spinner.then(request_spinner);
-    let remote_sessions = if command.remote || !command.local {
-        Some(crate::api::remote_proxy::list_agent_sessions(api_key, json).await)
-    } else {
-        None
+    let remote_sessions = match remote_key {
+        Some(api_key) => Some(crate::api::remote_proxy::list_agent_sessions(api_key, json).await),
+        None => None,
     };
     if let Some(mut spinner) = spinner {
         spinner.stop_and_persist("", "");
@@ -558,12 +560,19 @@ pub async fn handle_sessions(
     if !silent && !show_spinner {
         println!();
     }
-    format_sessions(&rows, json)
+    format_sessions(&rows, json)?;
+    if api_key.is_none() && !command.local && !silent {
+        eprintln!(
+            "\nShowing local sessions only. Remote sessions need a Stashbase account: \
+             stashbase setup"
+        );
+    }
+    Ok(())
 }
 
 pub async fn handle_revoke(
     command: crate::cmd::agent::AgentRevokeCommand,
-    api_key: &str,
+    api_key: Option<&str>,
     json: bool,
     silent: bool,
 ) -> Result<()> {
@@ -577,7 +586,7 @@ pub async fn handle_revoke(
         }
     }
     let Some(session_id) = command.session_id.as_deref() else {
-        return handle_revoke_all(command, api_key, json, silent).await;
+        return handle_revoke_all(command, api_key.unwrap_or_default(), json, silent).await;
     };
     if !is_valid_agent_session_id(session_id) {
         let error = crate::models::validation::InputValidationError::AgentSession(
@@ -614,6 +623,12 @@ pub async fn handle_revoke(
             session_id
         );
     }
+    let Some(api_key) = api_key else {
+        anyhow::bail!(
+            "No active local agent session found with ID '{session_id}'. Remote sessions need a \
+             Stashbase account: stashbase setup"
+        );
+    };
     let mut spinner = (!silent).then(request_spinner);
     let result = crate::api::remote_proxy::revoke_agent_session(api_key, session_id, json).await;
     if let Some(ref mut spinner) = spinner {
