@@ -89,10 +89,65 @@ The same profile format works in each place.
 | **Your machine** | `agent run`, using the sandbox built into macOS or Linux | No |
 | **Docker** | `agent run --docker-sandbox true`, the [stronger sandbox](#threat-model-and-security-boundary) | No |
 | **Separate git worktrees** | `agent run --worktree`, so several agents can work on one repository | No |
-| **Your own server** | [`agent run --ssh`](docs/ssh.md), over your own SSH setup | No |
-| **Cloud sandbox** | [`agent run --cloud`](docs/cloud-sandboxes.md), keeps running after you close your laptop | Yes |
+| **Your own server** | [`stashbase ssh`](#your-own-server), over your own SSH setup | No |
+| **Cloud sandbox** | [`agent run --cloud`](#cloud-sandboxes), keeps running after you close your laptop | Yes |
 
-A [Stashbase account](https://stashbase.dev) also adds what a team needs: shared secrets, personal credentials, and [remote sessions](docs/remote-sessions.md) where credentials never reach your machine.
+### Docker
+
+The [stronger sandbox](#threat-model-and-security-boundary): the agent sees only the folder you start it in. Claude Code and Codex are already in the image, and you can use your own.
+
+```bash
+stashbase agent run --docker-sandbox true --profile coding -- claude
+```
+
+To make it the default, set `backend = "docker"` under `[sandbox]` in the profile. See [Sandboxing](docs/sandboxing.md#docker-backend).
+
+### Several agents at once
+
+Each agent gets its own git worktree and branch, so they don't touch each other's files or yours:
+
+```bash
+stashbase agent run --worktree --profile coding -- claude
+stashbase agent worktrees list
+stashbase agent worktrees merge amber-river-storm   # after you've reviewed the work
+```
+
+See [Worktrees](docs/sandboxing.md#worktrees).
+
+### Your own server
+
+Install Stashbase on a Linux machine you reach over SSH, then connect. Agents keep running there when you disconnect:
+
+```bash
+stashbase ssh install mybox   # a host from ~/.ssh/config, or user@host
+stashbase ssh setup mybox
+stashbase ssh open mybox
+```
+
+See [A machine you reach over SSH](docs/ssh.md).
+
+### Cloud sandboxes
+
+Run the agent in its own virtual machine in the cloud. Stashbase copies your checkout there, applies the same profile, and the agent keeps working after you close your laptop. Needs an account.
+
+```bash
+stashbase agent run --cloud --profile coding -- claude
+stashbase sandboxes list
+stashbase sandboxes connect <ID>   # go back to a running agent
+git fetch sandbox                  # get its commits
+```
+
+See [Cloud sandboxes](docs/cloud-sandboxes.md).
+
+### Remote sessions
+
+The agent runs on your machine, but the credentials stay in Stashbase and never reach it. You can watch or stop the session from the dashboard. Needs an account with an active plan.
+
+```bash
+stashbase agent run --remote --profile coding -- claude
+```
+
+See [Remote sessions](docs/remote-sessions.md).
 
 ## What You Control
 
@@ -132,7 +187,7 @@ methods = ["GET"]
 paths = ["/repos/my-org/*"]
 ```
 
-The agent gets a placeholder. The [Agent Proxy](docs/agent-proxy.md) swaps in the real token only for requests that match the rules, so this one can read from `my-org` and nothing else. With an account, the values can come from a shared project instead of a file.
+The agent gets a placeholder. The [Agent Proxy](docs/agent-proxy.md) swaps in the real token only for requests that match the rules, so this one can read from `my-org` and nothing else. With an account, the values can come from [a shared project](#secrets-and-teams) instead of a file.
 
 ### MCP tools
 
@@ -154,7 +209,13 @@ The agent doesn't see tools you haven't allowed, and calls to them are refused. 
 
 ### Package installs
 
-[Dependency hooks](docs/dependency-hooks.md) can block suspicious packages before Claude Code, Codex or Cursor installs them. The check needs an account.
+Block suspicious npm, Bun, pnpm and Yarn packages before Claude Code, Codex or Cursor installs them:
+
+```bash
+stashbase agent hooks deps install claude
+```
+
+Inside `agent run`, also add `allow_hooks = ["dependency_check"]` to the profile. The check needs an account. See [Dependency hooks](docs/dependency-hooks.md).
 
 **More:** [all profile settings](docs/agent-profiles.md) · [rules on request bodies](docs/agent-profiles/request-conditions.md) · [integration examples](docs/agent-profiles/integrations.md)
 
@@ -170,12 +231,30 @@ stashbase agent sessions revoke <session-id>   # cut one off
 
 Logs stay on your machine and record the host, method, credential name and decision, never secret values or request bodies. See [Audit logs](docs/agent-proxy.md#audit-logs-and-session-revocation).
 
-If you used `--worktree`, review the agent's work and then merge it:
+## Secrets and Teams
+
+Optional, with a [Stashbase account](https://stashbase.dev). Keep your team's secrets in projects and environments instead of passing `.env` files around, and let people and agents use the same ones.
 
 ```bash
-stashbase agent worktrees list
-stashbase agent worktrees merge <name>
+stashbase setup                                          # connect your account
+stashbase secrets upload .env -p my-app -e development   # upload what you have
+stashbase run -p my-app -e development -- npm run dev    # run your app with them
 ```
+
+To let an agent use them, point the profile at the environment instead of a file. The agent still sees only placeholders:
+
+```toml
+[secrets]
+project = "my-app"
+environment = "development"
+```
+
+- **Access per project:** give people and teams a viewer, editor or admin role.
+- **History:** see who changed or used each secret, and roll back a change.
+- **Personal credentials:** each person's own keys, which teammates can't see, for [remote sessions](docs/remote-sessions.md).
+- **Secret scanning:** catch hardcoded secrets before they are committed, with `stashbase scan staged` or a git hook.
+
+See [Secret Management](docs/secrets.md) for all commands.
 
 ## Threat Model and Security Boundary
 
@@ -251,13 +330,7 @@ appendWindowsPath=false
 
 Then run `wsl --shutdown` from Windows, and install/run Stashbase inside WSL2. Keep agent workspaces in the WSL filesystem (not under `/mnt/c`).
 
-### Connect an account (optional)
-
-```bash
-stashbase setup
-```
-
-The CLI also manages team secrets, runs commands with them, and scans for hardcoded secrets. See [Secret Management](docs/secrets.md) and the [full documentation](https://docs.stashbase.dev/cli).
+For everything else, see the [full documentation](https://docs.stashbase.dev/cli).
 
 ## Contributing, License, and Contact
 
