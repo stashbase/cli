@@ -62,7 +62,7 @@ Your home folder
 
 It prints names and counts, never values, and sends nothing.
 
-**2. Set the rules.** Answer a few questions to create a profile:
+**2. Set the rules.** Answer a few questions to create a profile, and name it `coding` when it asks:
 
 ```bash
 stashbase agent init
@@ -70,10 +70,10 @@ stashbase agent init
 
 The defaults hide `~/.ssh`, `~/.aws`, `.env` and the credential files `agent check` found, make `.git` read-only, and allow only the hosts your agent needs to work.
 
-**3. Run your agent.** For Claude Code with the default profile name:
+**3. Run your agent.** For Claude Code:
 
 ```bash
-stashbase agent run --profile claude -- claude
+stashbase agent run --profile coding -- claude
 ```
 
 If the agent needs a host you haven't allowed, run `stashbase agent allow` in another terminal. You can allow it for this run or save it to the profile, and the agent can retry right away.
