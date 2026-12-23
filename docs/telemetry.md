@@ -51,7 +51,7 @@ first-run notice has been shown and never sends anything (the opt-out switches s
 ## What is never collected
 
 Commands or arguments, flag values, anything after `--`, file paths, repository
-names, project or environment names or IDs, secret names, values or
+names, vault names or IDs, secret names, values or
 placeholders, hosts or URLs, policy contents, usernames, machine names, error
 messages, environment variables, API keys, or IP addresses.
 

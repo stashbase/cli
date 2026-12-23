@@ -18,9 +18,8 @@ Set up a profile interactively:
 ```text
 $ stashbase agent init
 ? Coding agent › Claude Code
-? Credentials the agent may use › Secrets from a Stashbase environment
-? Stashbase project › my-project
-? Environment › development
+? Credentials the agent may use › Secrets from a Stashbase vault
+? Vault › my-app-development
 ? Secret name › GITHUB_TOKEN
 ? Host this secret is for (e.g. api.github.com) › api.github.com
 ? Also allow writes (POST/PUT/PATCH/DELETE)? › no
@@ -138,8 +137,7 @@ Global profiles used to be `[agent_profiles.<name>]` tables in `config.toml`. Th
 egress_hosts = ["api.github.com", "registry.npmjs.org"]
 
 [secrets]
-project = "my-project"
-environment = "development"
+vault = "my-app-development"
 
 [secrets.GITHUB_TOKEN]
 env = "GH_TOKEN"

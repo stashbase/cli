@@ -162,7 +162,7 @@ pub async fn handle_secrets_diff(args: HandleSecretsDiffArgs) -> Result<()> {
                         println!("{}", json_str);
                     } else {
                         if diff.is_empty() {
-                            println!("No differences found - local file secrets and Stashbase environment secrets are in sync.");
+                            println!("No differences found - local file secrets and Stashbase vault secrets are in sync.");
                         } else {
                             print!("{}", diff);
                         }

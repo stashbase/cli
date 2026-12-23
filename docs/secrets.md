@@ -1,6 +1,6 @@
 # Secret Management
 
-The CLI also supports traditional secret management for developers and CI/CD. Projects, environments, `stashbase run` with a project and secret scans need a [Stashbase account](https://stashbase.dev). To run coding agents, start with the [README](../README.md).
+The CLI also supports traditional secret management for developers and CI/CD. Vaults, `stashbase run` with a vault and secret scans need a [Stashbase account](https://stashbase.dev). To run coding agents, start with the [README](../README.md).
 
 ## CLI Profiles
 
@@ -14,7 +14,7 @@ stashbase config profile add acme --workspace acme-production
 stashbase config profile use acme
 
 # Use a profile for one command or an automation run.
-STASHBASE_PROFILE=acme stashbase projects list
+STASHBASE_PROFILE=acme stashbase vaults list
 ```
 
 Selection uses `STASHBASE_PROFILE`, then the configured default profile (or `default`). `--api-key` and `STASHBASE_API_KEY` override the selected profile's stored key, which is useful in CI.
@@ -48,25 +48,22 @@ API keys are stored in your OS secure credential store:
 - Linux: Secret Service (`secret-tool`)
 - Windows: DPAPI-encrypted local secret file
 
-When no credential store is available, such as on a server you reach over SSH (no Secret Service, or a locked Keychain), the key is stored in `credentials.toml` next to `config.toml`, readable only by you, and the CLI says so once when it saves the key. `stashbase agent run` hides that file from agents using the native sandbox, the same way it keeps `STASHBASE_API_KEY` out of their environment. On a shared or remote machine, prefer a key with narrow access, such as an environment account, over your personal key.
+When no credential store is available, such as on a server you reach over SSH (no Secret Service, or a locked Keychain), the key is stored in `credentials.toml` next to `config.toml`, readable only by you, and the CLI says so once when it saves the key. `stashbase agent run` hides that file from agents using the native sandbox, the same way it keeps `STASHBASE_API_KEY` out of their environment. On a shared or remote machine, prefer a key with narrow access, such as a vault API key, over your personal key.
 
 ## List and Export Secrets
 
 ```bash
-# List all projects
-stashbase projects list
+# List all vaults
+stashbase vaults list
 
-# List environments in a project
-stashbase environments list -p <PROJECT>
-
-# List secrets in a project/environment
-stashbase secrets list -p <PROJECT> -e <ENVIRONMENT>
+# List secrets in a vault
+stashbase secrets list --vault <VAULT>
 
 # Export a vault schema (names and metadata, no values)
 stashbase secrets schema pull --vault <VAULT>
 ```
 
-The schema export writes `env.schema.yaml` with vault metadata and secret names, never values or IDs. Use `--output <PATH>` for a different location.
+The schema export writes `env.schema.yaml` with vault metadata, secret names and comments, never values. Use `--output <PATH>` for a different location.
 
 ## Run Commands with Injected Secrets
 
@@ -76,8 +73,8 @@ For one-off commands or CI/CD, use `stashbase run` to load secrets and execute a
 # Load from interactive selection
 stashbase run -- npm run dev
 
-# Load from a project and environment
-stashbase run -p <PROJECT> -e <ENVIRONMENT> -- npm run dev
+# Load from a vault
+stashbase run --vault <VAULT> -- npm run dev
 
 # Load from a local dotenv, YAML, or JSON file
 stashbase run --file .env.production -- npm run dev

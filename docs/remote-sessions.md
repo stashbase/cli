@@ -2,7 +2,7 @@
 
 Remote sessions need a [Stashbase account](https://stashbase.dev) with an active plan.
 
-Use `--remote` to run with credentials managed entirely in the Stashbase control plane. Profiles can use either application secrets with `[secrets]` (requires `project` and `environment`) or user-specific `[personal_credentials]` (no Stashbase API key required):
+Use `--remote` to run with credentials managed entirely in the Stashbase control plane. Profiles can use either application secrets with `[secrets]` (requires `vault`) or user-specific `[personal_credentials]` (no Stashbase API key required):
 
 ```bash
 stashbase agent run --remote --profile coding -- codex

@@ -11,8 +11,7 @@ Claude Code can access external tools and APIs through agent profiles. For examp
 egress_hosts = ["api.anthropic.com", "platform.claude.com", "mcp.linear.app"]
 
 [secrets]
-project = "my-project"
-environment = "development"
+vault = "my-app-development"
 
 [secrets.LINEAR_API_KEY]
 env = "LINEAR_API_KEY"
@@ -49,8 +48,7 @@ egress_hosts = ["api.openai.com", "chatgpt.com", "auth.openai.com", "api.github.
 allow_hooks = ["dependency_check"]
 
 [secrets]
-project = "my-project"
-environment = "development"
+vault = "my-app-development"
 
 [secrets.GITHUB_TOKEN]
 env = "GH_TOKEN"
@@ -94,8 +92,7 @@ MCP servers over HTTP (like Linear) use a separate credential binding and tool a
 egress_hosts = ["mcp.linear.app"]
 
 [secrets]
-project = "my-project"
-environment = "development"
+vault = "my-app-development"
 
 [secrets.LINEAR_API_KEY]
 env = "LINEAR_API_KEY"
@@ -135,8 +132,7 @@ stdio MCP servers (most servers started with `npx` or `uvx`) are declared with `
 egress_hosts = ["api.anthropic.com", "platform.claude.com", "registry.npmjs.org"]
 
 [secrets]
-project = "my-project"
-environment = "development"
+vault = "my-app-development"
 
 [secrets.GITHUB_TOKEN]
 env = "GH_TOKEN"
@@ -172,8 +168,7 @@ For any HTTP API that uses a Bearer token:
 egress_hosts = ["api.example.com"]
 
 [secrets]
-project = "my-project"
-environment = "development"
+vault = "my-app-development"
 
 [secrets.API_KEY]
 env = "API_KEY"
@@ -211,8 +206,7 @@ Combine several independent secrets in a single profile:
 egress_hosts = ["registry.npmjs.org", "api.github.com", "api.openai.com"]
 
 [secrets]
-project = "my-project"
-environment = "development"
+vault = "my-app-development"
 
 [secrets.NPM_TOKEN]
 env = "NPM_TOKEN"
@@ -255,8 +249,7 @@ Mix shared secrets with a local `.env` file:
 file = ".env.local"
 
 [secrets]
-project = "my-project"
-environment = "development"
+vault = "my-app-development"
 
 [secrets.GITHUB_TOKEN]
 env = "GH_TOKEN"
@@ -277,7 +270,7 @@ methods = ["POST"]
 paths = ["/v1/*"]
 ```
 
-If `GITHUB_TOKEN` exists in `.env.local`, Stashbase uses it; otherwise it fetches from the project. If `OPENAI_API_KEY` is not in `.env.local`, Stashbase fetches it. The child receives placeholders for both.
+If `GITHUB_TOKEN` exists in `.env.local`, Stashbase uses it; otherwise it fetches from the vault. If `OPENAI_API_KEY` is not in `.env.local`, Stashbase fetches it. The child receives placeholders for both.
 
 ## Personal Credentials Example
 
@@ -288,8 +281,7 @@ Personal credentials are private to your account and available only in remote se
 egress_hosts = ["api.github.com", "mcp.linear.app"]
 
 [secrets]
-project = "my-project"
-environment = "development"
+vault = "my-app-development"
 
 [secrets.GITHUB_TOKEN]
 env = "GH_TOKEN"
@@ -321,7 +313,7 @@ Run with `--remote`:
 stashbase agent run --remote --profile full-access -- <your-tool>
 ```
 
-The profile mixes a shared GitHub token (from project/environment) with your personal Linear credential. Both are injected as placeholders; the real values never leave Stashbase servers.
+The profile mixes a shared GitHub token (from the vault) with your personal Linear credential. Both are injected as placeholders; the real values never leave Stashbase servers.
 
 ## Testing Policies Locally
 

@@ -18,7 +18,7 @@ use super::{
 #[command(override_usage = "secrets <COMMAND> --vault <VAULT> [OPTIONS]")]
 pub struct SecretArgs {
     /// Vault name or id
-    #[arg(long = "vault", conflicts_with_all = ["project", "environment"])]
+    #[arg(short = 'v', long = "vault", conflicts_with_all = ["project", "environment"])]
     pub vault: Option<String>,
 
     /// Project name
@@ -352,6 +352,8 @@ pub struct UploadSecrets {
 
 #[derive(Debug, Args)]
 #[command(override_usage = "secrets update [OPTIONS]")]
+// `-v` was already `--values` here. Moving it would send values from old scripts as a vault name.
+#[command(mut_arg("vault", |arg| arg.short(None)))]
 pub struct UpdateSecrets {
     #[clap(flatten)]
     pub shared_args: SharedProjectEnvArgs,
@@ -395,6 +397,7 @@ impl Display for SecretsFileFormat {
 pub struct SearchSecrets {
     /// Vault name or id
     #[arg(
+        short = 'v',
         long = "vault",
         conflicts_with = "project",
         required_unless_present = "project"

@@ -42,14 +42,13 @@ The child receives `LINEAR_API_KEY=<placeholder>`. When it sends a request to `m
 
 ## Combining with Shared Secrets
 
-A single profile can mix shared secrets (stored in Stashbase projects) and personal credentials:
+A single profile can mix shared secrets (stored in Stashbase vaults) and personal credentials:
 
 ```toml
 egress_hosts = ["api.github.com", "mcp.linear.app"]
 
 [secrets]
-project = "my-project"
-environment = "development"
+vault = "my-app-development"
 
 [secrets.GITHUB_TOKEN]
 env = "GH_TOKEN"
@@ -96,10 +95,10 @@ The child sees the safe placeholder locally; the remote proxy exchanges it for t
 
 | Aspect | Shared Secrets | Personal Credentials |
 |--------|---|---|
-| Storage | Stashbase project/environment | Account-only (private) |
-| Local access | Yes (with `file` or project/environment) | No (remote-only) |
+| Storage | Stashbase vault | Account-only (private) |
+| Local access | Yes (with `file` or a vault) | No (remote-only) |
 | Session type | Local or remote | Remote only |
-| Rotation | Project admin controls | User controls |
+| Rotation | Vault admin controls | User controls |
 | CLI exposure | Can be listed, exported, shown | Never visible locally |
 
 For local development with a single account, shared secrets work fine. For CI/CD where the session is temporary and scoped, personal credentials add an extra privacy layer.

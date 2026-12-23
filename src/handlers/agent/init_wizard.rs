@@ -98,9 +98,8 @@ pub enum CredentialSource {
         path: String,
         secrets: Vec<SecretGrant>,
     },
-    Environment {
-        project: String,
-        environment: String,
+    Vault {
+        vault: String,
         secrets: Vec<SecretGrant>,
     },
 }
@@ -109,7 +108,7 @@ impl CredentialSource {
     fn secrets(&self) -> &[SecretGrant] {
         match self {
             Self::None => &[],
-            Self::File { secrets, .. } | Self::Environment { secrets, .. } => secrets,
+            Self::File { secrets, .. } | Self::Vault { secrets, .. } => secrets,
         }
     }
 }
@@ -158,7 +157,7 @@ pub fn render_profile(answers: &WizardAnswers) -> Result<String> {
         CredentialSource::File { path, .. } => {
             root.insert("file".into(), Value::String(path.clone()));
         }
-        CredentialSource::None | CredentialSource::Environment { .. } => {}
+        CredentialSource::None | CredentialSource::Vault { .. } => {}
     }
     root.insert("egress_hosts".into(), strings(answers.egress_hosts()));
     if answers.agent.needs_network_listeners() {
@@ -181,14 +180,8 @@ pub fn render_profile(answers: &WizardAnswers) -> Result<String> {
     let secrets_list = answers.credentials.secrets();
     if !secrets_list.is_empty() {
         let mut secrets = Table::new();
-        if let CredentialSource::Environment {
-            project,
-            environment,
-            ..
-        } = &answers.credentials
-        {
-            secrets.insert("project".into(), Value::String(project.clone()));
-            secrets.insert("environment".into(), Value::String(environment.clone()));
+        if let CredentialSource::Vault { vault, .. } = &answers.credentials {
+            secrets.insert("vault".into(), Value::String(vault.clone()));
         }
         for grant in secrets_list {
             let mut methods: Vec<&str> = READ_METHODS.to_vec();
@@ -240,7 +233,7 @@ fn optional_sections(answers: &WizardAnswers) -> String {
     if answers.credentials.secrets().is_empty() {
         out.push_str(
             "\n# Grant a secret, sent only on matching requests.\n\
-             # file = \".env\"   # or, under [secrets]: project = \"...\", environment = \"...\"\n\
+             # file = \".env\"   # or, under [secrets]: vault = \"...\"\n\
              # [secrets.SECRET_NAME]\n\
              # [[secrets.SECRET_NAME.rules]]\n\
              # effect = \"allow\"\n\
@@ -337,7 +330,7 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
         &[
             "None",
             "Secrets from a local file",
-            "Secrets from a Stashbase environment",
+            "Secrets from a Stashbase vault",
         ],
         0,
     )? {
@@ -362,17 +355,15 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
             }
         }
         Some(_) => {
-            let project = text(&theme, "Stashbase project", None, false)?;
-            let environment = text(&theme, "Environment", Some("development"), false)?;
-            CredentialSource::Environment {
-                project,
-                environment,
+            let vault = text(&theme, "Vault", None, false)?;
+            CredentialSource::Vault {
+                vault,
                 secrets: prompt_secrets(&theme)?,
             }
         }
     };
     let credentials = match credentials {
-        CredentialSource::File { secrets, .. } | CredentialSource::Environment { secrets, .. }
+        CredentialSource::File { secrets, .. } | CredentialSource::Vault { secrets, .. }
             if secrets.is_empty() =>
         {
             println!("No secrets added; the profile will not load any credentials.");
@@ -579,12 +570,8 @@ fn print_summary(answers: &WizardAnswers, path: &str) {
     match &answers.credentials {
         CredentialSource::None => println!("  Credentials: none"),
         CredentialSource::File { path, .. } => println!("  Credentials: from {path}"),
-        CredentialSource::Environment {
-            project,
-            environment,
-            ..
-        } => {
-            println!("  Credentials: Stashbase {project}/{environment}")
+        CredentialSource::Vault { vault, .. } => {
+            println!("  Credentials: Stashbase vault {vault}")
         }
     }
     for secret in answers.credentials.secrets() {
@@ -708,15 +695,14 @@ mod tests {
     }
 
     #[test]
-    fn environment_secret_is_read_only_by_default() {
-        let toml = render_profile(&answers(CredentialSource::Environment {
-            project: "app".into(),
-            environment: "dev".into(),
+    fn vault_secret_is_read_only_by_default() {
+        let toml = render_profile(&answers(CredentialSource::Vault {
+            vault: "app-dev".into(),
             secrets: vec![grant(false)],
         }))
         .unwrap();
         let profile = parse(&toml);
-        assert_eq!(profile.secrets.project.as_deref(), Some("app"));
+        assert_eq!(profile.secrets.vault.as_deref(), Some("app-dev"));
         let binding = &profile.secrets.bindings["GITHUB_TOKEN"];
         assert_eq!(binding.env.as_deref(), Some("GH_TOKEN"));
         assert_eq!(binding.rules[0].methods, vec!["GET", "HEAD"]);
@@ -765,9 +751,8 @@ mod tests {
 
     #[test]
     fn output_never_contains_more_than_names() {
-        let toml = render_profile(&answers(CredentialSource::Environment {
-            project: "app".into(),
-            environment: "dev".into(),
+        let toml = render_profile(&answers(CredentialSource::Vault {
+            vault: "app-dev".into(),
             secrets: vec![grant(false)],
         }))
         .unwrap();

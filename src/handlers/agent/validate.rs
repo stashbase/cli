@@ -336,11 +336,9 @@ fn validate_remote_profile(profile: &AgentProfile) -> Vec<Check> {
         checks.push(ok(
             "Remote session profile",
             if needs_project_environment {
-                "Project/environment-backed secret bindings are compatible with --remote."
-                    .to_owned()
+                "Vault-backed secret bindings are compatible with --remote.".to_owned()
             } else {
-                "Personal credentials are compatible with --remote without project or environment."
-                    .to_owned()
+                "Personal credentials are compatible with --remote without a vault.".to_owned()
             },
         ));
     }

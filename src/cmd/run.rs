@@ -34,7 +34,7 @@ pub struct RunCommand {
     pub scope: Option<Scope>,
 
     /// Vault name or id
-    #[arg(long = "vault", conflicts_with_all = ["project", "environment"])]
+    #[arg(short = 'v', long = "vault", conflicts_with_all = ["project", "environment"])]
     pub vault: Option<String>,
 
     /// Project name or id

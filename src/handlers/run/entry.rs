@@ -2468,7 +2468,7 @@ fn loading_message(agent_run: bool) -> &'static str {
     if agent_run {
         "Loading bindings..."
     } else {
-        "Loading environment..."
+        "Loading secrets..."
     }
 }
 
@@ -2479,8 +2479,8 @@ fn loaded_message(secret_count: usize, agent_run: bool) -> String {
         (true, 0) => ("Egress-only profile", "secrets"),
         (true, 1) => ("Bindings loaded", "binding"),
         (true, _) => ("Bindings loaded", "bindings"),
-        (false, 1) => ("Environment loaded", "secret"),
-        (false, _) => ("Environment loaded", "secrets"),
+        (false, 1) => ("Secrets loaded", "secret"),
+        (false, _) => ("Secrets loaded", "secrets"),
     };
     format!("{label} ({secret_count} {noun})")
 }
@@ -3039,7 +3039,7 @@ mod tests {
     #[test]
     fn an_agent_run_loads_bindings_rather_than_an_environment() {
         assert_eq!(loading_message(true), "Loading bindings...");
-        assert_eq!(loading_message(false), "Loading environment...");
+        assert_eq!(loading_message(false), "Loading secrets...");
     }
 
     #[test]
@@ -3047,9 +3047,9 @@ mod tests {
         assert_eq!(loaded_message(0, true), "Egress-only profile (0 secrets)");
         assert_eq!(loaded_message(1, true), "Bindings loaded (1 binding)");
         assert_eq!(loaded_message(3, true), "Bindings loaded (3 bindings)");
-        assert_eq!(loaded_message(1, false), "Environment loaded (1 secret)");
-        assert_eq!(loaded_message(0, false), "Environment loaded (0 secrets)");
-        assert_eq!(loaded_message(10, false), "Environment loaded (10 secrets)");
+        assert_eq!(loaded_message(1, false), "Secrets loaded (1 secret)");
+        assert_eq!(loaded_message(0, false), "Secrets loaded (0 secrets)");
+        assert_eq!(loaded_message(10, false), "Secrets loaded (10 secrets)");
     }
 
     #[test]

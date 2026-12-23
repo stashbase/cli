@@ -479,7 +479,7 @@ fn run_json_error_clears_the_loading_spinner() {
     let stderr = text(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("no secrets found"), "{stderr}");
-    assert!(!stderr.contains("Loading environment...{"), "{stderr}");
+    assert!(!stderr.contains("Loading secrets...{"), "{stderr}");
 }
 
 #[test]

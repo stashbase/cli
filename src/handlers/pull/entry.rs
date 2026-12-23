@@ -436,7 +436,7 @@ pub async fn handle_pull(args: HandlePullArgs) -> Result<()> {
 
     let mut spinner = if !silent {
         Some(crate::utils::spinner::new_spinner(
-            "Pulling environment...",
+            "Pulling secrets...",
             Streams::Stderr,
         ))
     } else {

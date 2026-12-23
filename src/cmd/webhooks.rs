@@ -15,7 +15,7 @@ use super::{
 #[command(override_usage = "webhooks <COMMAND> --vault <VAULT> [OPTIONS]")]
 pub struct WebhookCommand {
     /// Vault name or id
-    #[arg(long = "vault", conflicts_with_all = ["project", "environment"])]
+    #[arg(short = 'v', long = "vault", conflicts_with_all = ["project", "environment"])]
     pub vault: Option<String>,
 
     /// Project name
@@ -101,7 +101,7 @@ pub enum WebhookSubcommand {
     /// Manage webhook logs
     Logs(WebhookLogsCommand),
 
-    /// Open environment webhook in browser
+    /// Open webhook in browser
     Open(OpenWebhooks),
 }
 
