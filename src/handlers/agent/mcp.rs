@@ -35,8 +35,8 @@ use crate::{
     },
     models::{
         agent::{
-            AgentBindingProfile, AgentFieldCondition, AgentHttpRuleEffect, AgentMcpRule,
-            AgentMcpServer, AgentProfile, AgentScalar,
+            AgentFieldCondition, AgentHttpRuleEffect, AgentMcpRule, AgentMcpServer, AgentProfile,
+            AgentScalar,
         },
         validation::{AgentSessionInputValidationError, InputValidationError},
     },
@@ -1254,8 +1254,8 @@ async fn remote_proxied_client(
     let mcp_rules = server_mcp_rules(server, &host, &path);
     let request = crate::api::remote_proxy::RemoteProxySessionRequest {
         api_key: api_key.to_owned(),
-        project_identifier: profile.secrets.project.clone(),
-        environment_identifier: profile.secrets.environment.clone(),
+        project_identifier: profile.secrets.session_scope().0,
+        environment_identifier: profile.secrets.session_scope().1,
         egress_hosts: profile.egress_hosts.clone().unwrap_or_default(),
         deny_hosts: profile.deny_hosts.clone().unwrap_or_default(),
         bindings: bindings.clone(),
@@ -1427,15 +1427,27 @@ async fn inspection_binding_policy(
     if profile.personal_credentials.contains_key(name) {
         bail!("MCP binding '{name}' is a personal credential and requires --remote");
     }
-    let source_name = binding_source_name(name, binding);
-    let local_value = local_binding_value(profile.file.as_deref(), source_name)?;
+    let source = binding.source(name);
+    let source_name = source.name;
+    // A file only stands in for the profile's own vault.
+    let file = profile.file.as_deref().filter(|_| source.vault.is_none());
+    let (project, environment) = match source.vault {
+        Some(vault) => (
+            Some(vault.to_owned()),
+            Some(crate::models::vaults::VAULT_ENVIRONMENT.to_owned()),
+        ),
+        None => (
+            profile.secrets.project.clone(),
+            profile.secrets.environment.clone(),
+        ),
+    };
+    let has_remote_source = project.is_some() && environment.is_some();
+    let local_value = local_binding_value(file, source_name)?;
     let value = if let Some(value) = local_value {
         value
-    } else if let (Some(api_key), Some(project), Some(environment)) = (
-        api_key,
-        profile.secrets.project.clone(),
-        profile.secrets.environment.clone(),
-    ) {
+    } else if let (Some(api_key), Some(project), Some(environment)) =
+        (api_key, project, environment)
+    {
         let response = secrets::pull(
             api_key.to_owned(),
             Some(project),
@@ -1459,13 +1471,8 @@ async fn inspection_binding_policy(
             .into_iter()
             .find(|secret| secret.name == source_name)
             .map(|secret| secret.value)
-            .context(format!(
-                "MCP binding '{name}' was not found in the configured project/environment"
-            ))?
-    } else if api_key.is_none()
-        && profile.secrets.project.is_some()
-        && profile.secrets.environment.is_some()
-    {
+            .context(format!("MCP binding '{name}' was not found in its vault"))?
+    } else if api_key.is_none() && has_remote_source {
         bail!(InputValidationError::MissingApiKey.format_error_output(json_format)?)
     } else {
         return Err(anyhow::anyhow!(format!(
@@ -1508,10 +1515,6 @@ async fn inspection_binding_policy(
         HashMap::from([(name.to_owned(), secret_injection)]),
         Some((header, placeholder_value)),
     ))
-}
-
-fn binding_source_name<'a>(name: &'a str, binding: &'a AgentBindingProfile) -> &'a str {
-    binding.from.as_deref().unwrap_or(name)
 }
 
 fn local_binding_value(file: Option<&str>, source_name: &str) -> Result<Option<String>> {
@@ -2141,10 +2144,9 @@ mod tests {
     use std::{collections::HashMap, fs};
 
     use super::{
-        agent_input_error, binding_source_name, configure_item_label, first_sentence,
-        format_conditions, local_binding_value, mcp_tools_page, render_rule_lines,
-        replace_mcp_allow_tools, tool_arguments, tool_decision, tool_rule_lines,
-        tool_rule_warnings, truncate, Paint,
+        agent_input_error, configure_item_label, first_sentence, format_conditions,
+        local_binding_value, mcp_tools_page, render_rule_lines, replace_mcp_allow_tools,
+        tool_arguments, tool_decision, tool_rule_lines, tool_rule_warnings, truncate, Paint,
     };
     use crate::models::{
         agent::{AgentBindingProfile, AgentMcpServer},
@@ -2498,10 +2500,7 @@ rules = [
             value_template: None,
         };
 
-        assert_eq!(
-            binding_source_name("GITHUB_TOKEN", &binding),
-            "GITHUB_TOKEN"
-        );
+        assert_eq!(binding.source("GITHUB_TOKEN").name, "GITHUB_TOKEN");
     }
 
     #[test]

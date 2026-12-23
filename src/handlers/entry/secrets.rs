@@ -84,7 +84,7 @@ pub async fn handle_secrets_commands(
             api_key,
             format,
             silent,
-            project: args.project,
+            project: args.vault.or(args.project).unwrap_or_default(),
             name: args.name,
             value: args.value,
             include_values: args.include_values,
@@ -106,7 +106,7 @@ pub async fn handle_secrets_commands(
         }
     };
 
-    let is_environment_scope = scope == Scope::Environment;
+    let is_environment_scope = scope == Scope::Vault;
 
     let mut project: Option<String> = None;
     let mut environment: Option<String> = None;

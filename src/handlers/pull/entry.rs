@@ -93,7 +93,7 @@ pub async fn handle_pull(args: HandlePullArgs) -> Result<()> {
     }
 
     // Handle environment scope - workspace scope behaves like no scope
-    let is_environment_scope = scope.as_ref() == Some(&Scope::Environment);
+    let is_environment_scope = scope.as_ref() == Some(&Scope::Vault);
 
     let project: Option<String>;
     let environment: Option<String>;
@@ -608,9 +608,8 @@ pub async fn handle_pull(args: HandlePullArgs) -> Result<()> {
                                             format!("")
                                         } else {
                                             format!(
-                                                "## ------\n## Project: {}\n## Environment: {}\n## ------\n\n",
+                                                "## ------\n## Vault: {}\n## ------\n\n",
                                                 project.as_deref().unwrap_or(""),
-                                                environment.as_deref().unwrap_or(""),
                                             )
                                         };
 
@@ -706,12 +705,11 @@ pub async fn handle_pull(args: HandlePullArgs) -> Result<()> {
 
                                     let str = format_secrets(secrets.clone(), &secrets_format);
                                     let prefix = if is_environment_scope {
-                                        "## ------\n## Environment Scope\n## ------\n\n".to_string()
+                                        "## ------\n## Vault scope\n## ------\n\n".to_string()
                                     } else {
                                         format!(
-                                            "## ------\n## Project: {}\n## Environment: {}\n## ------\n\n",
+                                            "## ------\n## Vault: {}\n## ------\n\n",
                                             project.as_deref().unwrap_or(""),
-                                            environment.as_deref().unwrap_or(""),
                                         )
                                     };
 

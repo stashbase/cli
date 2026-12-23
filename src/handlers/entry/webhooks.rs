@@ -100,7 +100,7 @@ pub async fn handle_webhook_commands(
         }
     };
 
-    let is_environment_scope = scope.as_ref() == Some(&Scope::Environment);
+    let is_environment_scope = scope.as_ref() == Some(&Scope::Vault);
 
     // required options
     let mut project: Option<String> = None;

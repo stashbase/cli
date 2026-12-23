@@ -329,7 +329,7 @@ fn validate_remote_profile(profile: &AgentProfile) -> Vec<Check> {
     {
         checks.push(fail(
             "Remote session profile",
-            "--remote requires [secrets] to set both 'project' and 'environment' when [secrets.*] bindings are used, or supports personal-credential-only bindings without a local file. Egress-only profiles are not supported."
+            "--remote requires 'vault' in [secrets] when [secrets.*] bindings are used, or supports personal-credential-only bindings without a local file. Egress-only profiles are not supported."
                 .to_owned(),
         ));
     } else {
@@ -446,7 +446,10 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
                 match (&profile.file, &profile.secrets.project) {
                     (Some(file), Some(_)) => format!("Local file '{file}' with remote fallback"),
                     (Some(file), None) => format!("Local file '{file}'"),
-                    (None, Some(_)) => "Remote project and environment".to_owned(),
+                    (None, Some(project)) => match &profile.secrets.vault {
+                        Some(vault) => format!("Vault '{vault}'"),
+                        None => format!("Project '{project}'"),
+                    },
                     _ => unreachable!(),
                 }
             },
@@ -455,10 +458,10 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
         checks.push(fail(
             "Secret source",
             if personal_credentials_only {
-                "Personal credentials cannot use 'file' and, when [secrets] is set, require both 'project' and 'environment'."
+                "Personal credentials cannot use 'file' and, when [secrets] is set, it must name a 'vault'."
                     .to_owned()
             } else {
-                "Set 'file', both [secrets] 'project' and 'environment', or both sources together."
+                "Set 'vault' in [secrets], 'file', or both."
                     .to_owned()
             },
         ));
@@ -601,6 +604,17 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
                 format!("Secret binding '{target}'"),
                 "'from' must not be empty when set.".to_owned(),
             ));
+        }
+        if let Some(vault) = crate::models::agent::SecretSource::parse(source).vault {
+            let name = crate::models::agent::SecretSource::parse(source).name;
+            if crate::utils::validation::validate_project_identifier(vault, false).is_err()
+                || crate::utils::validation::validate_secret_name(name).is_err()
+            {
+                checks.push(fail(
+                    format!("Secret binding '{target}'"),
+                    format!("'from' is '{source}', but must be NAME or vault/NAME."),
+                ));
+            }
         }
         bindings.entry(source).or_default().push(target);
 
@@ -1951,6 +1965,7 @@ mod tests {
             workspace: Default::default(),
             mcp_servers: HashMap::new(),
             secrets: crate::models::agent::AgentSecretsProfile {
+                vault: None,
                 project: Some("project".to_owned()),
                 environment: Some("development".to_owned()),
                 bindings: HashMap::from([(
@@ -1988,6 +2003,7 @@ mod tests {
             workspace: Default::default(),
             mcp_servers: HashMap::new(),
             secrets: crate::models::agent::AgentSecretsProfile {
+                vault: None,
                 project: Some("project".to_owned()),
                 environment: Some("development".to_owned()),
                 bindings: HashMap::from([(
@@ -2086,6 +2102,7 @@ mod tests {
             workspace: Default::default(),
             mcp_servers: HashMap::new(),
             secrets: crate::models::agent::AgentSecretsProfile {
+                vault: None,
                 project: Some("project".to_owned()),
                 environment: Some("development".to_owned()),
                 bindings: HashMap::from([
@@ -2148,6 +2165,7 @@ mod tests {
             workspace: Default::default(),
             mcp_servers: HashMap::new(),
             secrets: crate::models::agent::AgentSecretsProfile {
+                vault: None,
                 project: Some("project".to_owned()),
                 environment: Some("development".to_owned()),
                 bindings: HashMap::from([("API_KEY".to_owned(), binding.clone())]),

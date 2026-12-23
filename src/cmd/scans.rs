@@ -122,17 +122,12 @@ pub struct ScanStaged {
     #[clap(long = "ignore-secret-regexes", alias = "ignore-regexes", num_args = 1..)]
     pub ignore_secret_regexes: Vec<String>,
 
-    /// Project to find matched secret values
-    #[clap(long = "match-project")]
+    /// Vault to find matched secret values
+    #[clap(long = "match-vault", alias = "match-project", value_name = "VAULT")]
     pub match_project: Option<String>,
 
-    /// Environments to find matched secret values in the specified project; defaults to all environments in the project
-    ///
-    /// Environments can be selected by:
-    /// - Name
-    /// - ID
-    /// - Folder (e.g. `folder-*`)
-    #[clap(long = "match-environments", num_args = 1..)]
+    // from before vaults, kept for old scripts
+    #[clap(long = "match-environments", num_args = 1.., hide = true)]
     pub match_environments: Vec<String>,
 
     /// Local files with secrets (like .env) to find matched secret values
@@ -167,17 +162,12 @@ pub struct ScanChanges {
     #[clap(long = "ignore-secret-regexes", alias = "ignore-regexes", num_args = 1..)]
     pub ignore_secret_regexes: Vec<String>,
 
-    /// Project to find matched secret values
-    #[clap(long = "match-project")]
+    /// Vault to find matched secret values
+    #[clap(long = "match-vault", alias = "match-project", value_name = "VAULT")]
     pub match_project: Option<String>,
 
-    /// Environments to find matched secret values in the specified project; defaults to all environments in the project
-    ///
-    /// Environments can be selected by:
-    /// - Name
-    /// - ID
-    /// - Folder (e.g. `folder-*`)
-    #[clap(long = "match-environments", num_args = 1..)]
+    // from before vaults, kept for old scripts
+    #[clap(long = "match-environments", num_args = 1.., hide = true)]
     pub match_environments: Vec<String>,
 
     /// Local files with secrets (like .env) to find matched secret values
@@ -215,17 +205,12 @@ pub struct ScanCommits {
     #[clap(long = "ignore-secret-regexes", alias = "ignore-regexes", num_args = 1..)]
     pub ignore_secret_regexes: Vec<String>,
 
-    /// Project to find matched secret values
-    #[clap(long = "match-project")]
+    /// Vault to find matched secret values
+    #[clap(long = "match-vault", alias = "match-project", value_name = "VAULT")]
     pub match_project: Option<String>,
 
-    /// Environments to find matched secret values in the specified project; defaults to all environments in the project
-    ///
-    /// Environments can be selected by:
-    /// - Name
-    /// - ID
-    /// - Folder (e.g. `folder-*`)
-    #[clap(long = "match-environments", num_args = 1..)]
+    // from before vaults, kept for old scripts
+    #[clap(long = "match-environments", num_args = 1.., hide = true)]
     pub match_environments: Vec<String>,
 
     /// Local files with secrets (like .env) to find matched secret values

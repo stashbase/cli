@@ -47,7 +47,7 @@ pub async fn handle_environment_commands(
             get_cmd.format.clone(),
         );
 
-        if get_cmd.scope == Some(Scope::Environment) {
+        if get_cmd.scope == Some(Scope::Vault) {
             handle_get_environment(api_key.clone(), format, silent, None, None).await?;
         } else {
             match get_cmd.identifier.clone() {
@@ -82,7 +82,7 @@ pub async fn handle_environment_commands(
 
         return Ok(());
     } else if let EnvironmentSubcommand::Open(open_cmd) = &cmd.subcommand {
-        if open_cmd.scope == Some(Scope::Environment) {
+        if open_cmd.scope == Some(Scope::Vault) {
             handle_open_environment(api_key.clone(), None, None, raw_output, silent).await?;
         } else {
             match open_cmd.identifier.clone() {

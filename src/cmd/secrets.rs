@@ -4,6 +4,7 @@ use clap::{Args, Subcommand, ValueEnum};
 
 use crate::models::{
     scope::Scope, secrets::SecretsSearchOutputFormat, validation::InputValidationError,
+    vaults::VAULT_ENVIRONMENT,
 };
 
 use super::{
@@ -14,16 +15,18 @@ use super::{
 };
 
 #[derive(Debug, Args)]
-#[command(
-    override_usage = "secrets <COMMAND> (-p <PROJECT> -e <ENVIRONMENT> | --scope=environment) [OPTIONS]"
-)]
+#[command(override_usage = "secrets <COMMAND> --vault <VAULT> [OPTIONS]")]
 pub struct SecretArgs {
+    /// Vault name or id
+    #[arg(long = "vault", conflicts_with_all = ["project", "environment"])]
+    pub vault: Option<String>,
+
     /// Project name
-    #[arg(short = 'p', long = "project", required = false)]
+    #[arg(short = 'p', long = "project", required = false, hide = true)]
     pub project: Option<String>,
 
     /// Environment name
-    #[arg(short = 'e', long = "environment", required = false)]
+    #[arg(short = 'e', long = "environment", required = false, hide = true)]
     pub environment: Option<String>,
 
     /// API scope [default: workspace]
@@ -35,9 +38,21 @@ pub struct SecretArgs {
 }
 
 impl SecretArgs {
+    /// The project to send: `--vault` is a project whose one environment stays hidden.
+    pub fn project(&self) -> Option<&str> {
+        self.vault.as_deref().or(self.project.as_deref())
+    }
+
+    pub fn environment(&self) -> Option<&str> {
+        match self.vault {
+            Some(_) => Some(VAULT_ENVIRONMENT),
+            None => self.environment.as_deref(),
+        }
+    }
+
     pub fn try_get_project_environment(&self) -> Result<(String, String), InputValidationError> {
-        let root_project: Option<_> = self.project.as_deref();
-        let root_environment: Option<_> = self.environment.as_deref();
+        let root_project = self.project();
+        let root_environment = self.environment();
 
         let (project, environment) = self.subcommand.get_project_environment();
 
@@ -71,56 +86,30 @@ impl SecretArgs {
 impl SecretSubcommand {
     pub fn get_project_environment(&self) -> (Option<&str>, Option<&str>) {
         match &self {
-            SecretSubcommand::List(l) => (
-                l.shared_args.project.as_deref(),
-                l.shared_args.environment.as_deref(),
-            ),
-            SecretSubcommand::Get(g) => (
-                g.shared_args.project.as_deref(),
-                g.shared_args.environment.as_deref(),
-            ),
-            SecretSubcommand::Upsert(s) => (
-                s.shared_args.project.as_deref(),
-                s.shared_args.environment.as_deref(),
-            ),
-            SecretSubcommand::Create(c) => (
-                c.shared_args.project.as_deref(),
-                c.shared_args.environment.as_deref(),
-            ),
-            SecretSubcommand::Update(u) => (
-                u.shared_args.project.as_deref(),
-                u.shared_args.environment.as_deref(),
-            ),
-            SecretSubcommand::Upload(u) => (
-                u.shared_args.project.as_deref(),
-                u.shared_args.environment.as_deref(),
-            ),
-            SecretSubcommand::Delete(d) => (
-                d.shared_args.project.as_deref(),
-                d.shared_args.environment.as_deref(),
-            ),
-            SecretSubcommand::Search(search_secrets) => {
-                (Some(search_secrets.project.as_str()), None)
-            }
+            SecretSubcommand::List(l) => (l.shared_args.project(), l.shared_args.environment()),
+            SecretSubcommand::Get(g) => (g.shared_args.project(), g.shared_args.environment()),
+            SecretSubcommand::Upsert(s) => (s.shared_args.project(), s.shared_args.environment()),
+            SecretSubcommand::Create(c) => (c.shared_args.project(), c.shared_args.environment()),
+            SecretSubcommand::Update(u) => (u.shared_args.project(), u.shared_args.environment()),
+            SecretSubcommand::Upload(u) => (u.shared_args.project(), u.shared_args.environment()),
+            SecretSubcommand::Delete(d) => (d.shared_args.project(), d.shared_args.environment()),
+            SecretSubcommand::Search(search_secrets) => (search_secrets.project(), None),
             SecretSubcommand::Diff(diff_secrets) => (
-                diff_secrets.shared_args.project.as_deref(),
-                diff_secrets.shared_args.environment.as_deref(),
+                diff_secrets.shared_args.project(),
+                diff_secrets.shared_args.environment(),
             ),
             SecretSubcommand::Metadata(m) => match &m.subcommand {
-                MetadataSecretSubcommand::List(l) => (
-                    l.shared_args.project.as_deref(),
-                    l.shared_args.environment.as_deref(),
-                ),
-                MetadataSecretSubcommand::Get(g) => (
-                    g.shared_args.project.as_deref(),
-                    g.shared_args.environment.as_deref(),
-                ),
+                MetadataSecretSubcommand::List(l) => {
+                    (l.shared_args.project(), l.shared_args.environment())
+                }
+                MetadataSecretSubcommand::Get(g) => {
+                    (g.shared_args.project(), g.shared_args.environment())
+                }
             },
             SecretSubcommand::Schema(s) => match &s.subcommand {
-                SchemaSecretSubcommand::Pull(p) => (
-                    p.shared_args.project.as_deref(),
-                    p.shared_args.environment.as_deref(),
-                ),
+                SchemaSecretSubcommand::Pull(p) => {
+                    (p.shared_args.project(), p.shared_args.environment())
+                }
             },
             // push/pull resolve project and environment from stashbase.yaml
             SecretSubcommand::Push(_) | SecretSubcommand::Pull(_) => (None, None),
@@ -183,13 +172,13 @@ pub enum SecretSubcommand {
     /// Read operational metadata for secrets
     Metadata(MetadataSecrets),
 
-    /// Manage safe, redacted environment schema for coding agents
+    /// Manage safe, redacted secrets schema for coding agents
     Schema(SchemaSecrets),
 
-    /// Push secrets from a local file to the environment
+    /// Push secrets from a local file to a vault
     Push(PushCommand),
 
-    /// Pull secrets from the environment to a local file
+    /// Pull secrets from a vault to a local file
     Pull(PullCommand),
 }
 
@@ -201,14 +190,12 @@ pub struct SchemaSecrets {
 
 #[derive(Debug, Subcommand)]
 pub enum SchemaSecretSubcommand {
-    /// Export project, environment, and secret metadata as YAML
+    /// Export vault and secret metadata as YAML
     Pull(PullSecretSchema),
 }
 
 #[derive(Debug, Args)]
-#[command(
-    override_usage = "secrets schema pull --project <PROJECT> --environment <ENVIRONMENT> [--output <OUTPUT>] [OPTIONS]"
-)]
+#[command(override_usage = "secrets schema pull --vault <VAULT> [--output <OUTPUT>] [OPTIONS]")]
 pub struct PullSecretSchema {
     #[clap(flatten)]
     pub shared_args: SharedProjectEnvArgs,
@@ -230,7 +217,7 @@ pub struct MetadataSecrets {
 
 #[derive(Debug, Subcommand)]
 pub enum MetadataSecretSubcommand {
-    /// List metadata for all visible secrets in environment
+    /// List metadata for all visible secrets in a vault
     List(ListSecretMetadata),
     /// Get metadata for a single secret by name
     Get(GetSecretMetadata),
@@ -404,11 +391,19 @@ impl Display for SecretsFileFormat {
 }
 
 #[derive(Debug, Args)]
-#[command(override_usage = "secrets search -p <PROJECT> [OPTIONS]")]
+#[command(override_usage = "secrets search --vault <VAULT> [OPTIONS]")]
 pub struct SearchSecrets {
+    /// Vault name or id
+    #[arg(
+        long = "vault",
+        conflicts_with = "project",
+        required_unless_present = "project"
+    )]
+    pub vault: Option<String>,
+
     /// Project name
-    #[arg(value_enum, short = 'p', long = "project", required = true)]
-    pub project: String,
+    #[arg(short = 'p', long = "project", hide = true)]
+    pub project: Option<String>,
 
     /// Secret name to search for
     #[arg(value_enum, long = "name", required = false)]
@@ -432,6 +427,12 @@ pub struct SearchSecrets {
 
     #[arg(long = "scope", value_enum, hide = true, hide_long_help = true)]
     pub scope: Option<Scope>,
+}
+
+impl SearchSecrets {
+    pub fn project(&self) -> Option<&str> {
+        self.vault.as_deref().or(self.project.as_deref())
+    }
 }
 
 #[derive(Debug, Args)]

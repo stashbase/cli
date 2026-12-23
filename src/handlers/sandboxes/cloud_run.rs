@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsStr,
     fs::{self, File},
     io::{IsTerminal, Write},
@@ -29,6 +29,7 @@ use crate::{
         agent::{AgentSecretsProfile, SandboxBackend},
         api_client::GetRequestApiResponse,
         secrets::SecretMetadataListResponse,
+        vaults::VAULT_ENVIRONMENT,
     },
     utils::{
         spinner::{new_spinner, Streams},
@@ -503,8 +504,33 @@ async fn check_secret_bindings(
     if profile.bindings.is_empty() {
         return Ok(());
     }
-    let (Some(project), Some(environment)) = (&profile.project, &profile.environment) else {
-        bail!("Set both project and environment in [secrets] to use secret bindings in a cloud sandbox.");
+    let mut by_source = BTreeMap::<(String, String), Vec<&str>>::new();
+    for (name, binding) in &profile.bindings {
+        let source = binding.source(name);
+        let scope = match (source.vault, &profile.project, &profile.environment) {
+            (Some(vault), _, _) => (vault.to_owned(), VAULT_ENVIRONMENT.to_owned()),
+            (None, Some(project), Some(environment)) => (project.clone(), environment.clone()),
+            _ => bail!("Set 'vault' in [secrets] to use secret bindings in a cloud sandbox."),
+        };
+        by_source.entry(scope).or_default().push(source.name);
+    }
+    for ((project, environment), names) in by_source {
+        check_secrets_available(&project, &environment, &names, api_key, silent).await?;
+    }
+    Ok(())
+}
+
+async fn check_secrets_available(
+    project: &str,
+    environment: &str,
+    names: &[&str],
+    api_key: &str,
+    silent: bool,
+) -> Result<()> {
+    let label = if environment == VAULT_ENVIRONMENT {
+        project.to_owned()
+    } else {
+        format!("{project}/{environment}")
     };
     validate_project_environment_identifier(project, environment, true)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -512,8 +538,8 @@ async fn check_secret_bindings(
     let metadata: SecretMetadataListResponse = spin(silent, async {
         match secrets::list_secret_metadata(
             api_key.to_owned(),
-            Some(project.clone()),
-            Some(environment.clone()),
+            Some(project.to_owned()),
+            Some(environment.to_owned()),
         )
         .await
         {
@@ -525,7 +551,7 @@ async fn check_secret_bindings(
         }
     })
     .await
-    .with_context(|| format!("Could not verify secret bindings for {project}/{environment}."))?;
+    .with_context(|| format!("Could not verify secret bindings for {label}."))?;
 
     let availability: HashMap<_, _> = metadata
         .secrets
@@ -533,8 +559,7 @@ async fn check_secret_bindings(
         .map(|secret| (secret.name.as_str(), secret.has_value))
         .collect();
     let mut unavailable = BTreeSet::new();
-    for (name, binding) in &profile.bindings {
-        let source = binding.from.as_deref().unwrap_or(name);
+    for source in names {
         match availability.get(source) {
             Some(true) => {}
             Some(false) => {
@@ -547,7 +572,7 @@ async fn check_secret_bindings(
     }
     ensure!(
         unavailable.is_empty(),
-        "Required secrets are unavailable in {project}/{environment}.\n{}",
+        "Required secrets are unavailable in {label}.\n{}",
         unavailable.into_iter().collect::<Vec<_>>().join(", ")
     );
     Ok(())

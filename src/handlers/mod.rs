@@ -15,4 +15,5 @@ pub mod secrets;
 pub mod setup;
 pub mod ssh;
 pub mod telemetry;
+pub mod vaults;
 pub mod webhooks;

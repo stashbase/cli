@@ -32,6 +32,8 @@ pub struct Project {
 pub struct CreateProjectPayload {
     pub name: String,
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub create_default_environment: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

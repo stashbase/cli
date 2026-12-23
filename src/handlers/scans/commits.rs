@@ -255,7 +255,7 @@ pub async fn handle_scan_unpushed_commit_hunks(
     let project_identifier = match match_project {
         Some(p) => Some(p),
         None => match config.match_config {
-            Some(c) => c.project.as_ref().and_then(|p| p.identifier.clone()),
+            Some(c) => c.vault_identifier(),
             None => None,
         },
     };

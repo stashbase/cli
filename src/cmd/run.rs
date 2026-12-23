@@ -33,12 +33,16 @@ pub struct RunCommand {
     #[arg(long = "scope", value_enum)]
     pub scope: Option<Scope>,
 
+    /// Vault name or id
+    #[arg(long = "vault", conflicts_with_all = ["project", "environment"])]
+    pub vault: Option<String>,
+
     /// Project name or id
-    #[arg(short = 'p', long = "project")]
+    #[arg(short = 'p', long = "project", hide = true)]
     pub project: Option<String>,
 
     /// Enviornment name or id
-    #[arg(short = 'e', long = "environment")]
+    #[arg(short = 'e', long = "environment", hide = true)]
     pub environment: Option<String>,
 
     /// Select secret names
@@ -79,9 +83,9 @@ impl RunCommand {
         if let Some(scope) = &self.scope {
             // Only restrict flags when using environment scope
             // Workspace scope behaves like no scope (allows project/environment/config)
-            if *scope == Scope::Environment {
+            if *scope == Scope::Vault {
                 // If environment scope is provided, don't allow project and environment flags
-                if self.project.is_some() || self.environment.is_some() {
+                if self.vault.is_some() || self.project.is_some() || self.environment.is_some() {
                     return Err(InputValidationError::CmdArgs(
                         CmdArgInputValidationError::ConflictingScopeAndProjectEnvironment,
                     ));

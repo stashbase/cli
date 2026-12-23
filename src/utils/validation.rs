@@ -101,16 +101,15 @@ pub enum IdentifierResource {
 }
 
 pub fn resource_name_has_id_format(resource: IdentifierResource, input: &str) -> bool {
-    let prefix = match resource {
-        IdentifierResource::Project => "proj_",
-        IdentifierResource::Environment => "env_",
+    // vault IDs were `proj_` before vaults, both are accepted
+    let prefixes: &[&str] = match resource {
+        IdentifierResource::Project => &["vault_", "proj_"],
+        IdentifierResource::Environment => &["env_"],
     };
 
-    if !input.starts_with(prefix) {
+    let Some(id_without_prefix) = prefixes.iter().find_map(|p| input.strip_prefix(p)) else {
         return false;
-    }
-
-    let id_without_prefix = &input[prefix.len()..];
+    };
 
     if id_without_prefix.len() != 22 {
         return false;

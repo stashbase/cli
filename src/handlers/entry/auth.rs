@@ -121,16 +121,14 @@ fn whoami_table_rows(auth: &CurrentAuthResponse) -> Vec<WhoamiTableRow> {
             }
         }
         CurrentAuthResponse::EnvironmentAccount { data } => {
-            rows.push(row("Type", "environment_account"));
+            rows.push(row("Type", "vault_api_key"));
             rows.push(row("ID", &data.id));
             rows.push(row("Name", &data.name));
             rows.push(row("Workspace ID", &data.workspace.id));
             rows.push(row("Workspace Name", &data.workspace.name));
             rows.push(row("Workspace Slug", &data.workspace.slug));
-            rows.push(row("Project ID", &data.project.id));
-            rows.push(row("Project Name", &data.project.name));
-            rows.push(row("Environment ID", &data.project.environment.id));
-            rows.push(row("Environment Name", &data.project.environment.name));
+            rows.push(row("Vault ID", &data.project.id));
+            rows.push(row("Vault Name", &data.project.name));
 
             let mut permission_entries: Vec<_> = data.permissions.iter().collect();
             permission_entries.sort_by(|a, b| a.0.cmp(b.0));
@@ -150,7 +148,7 @@ fn whoami_table_rows(auth: &CurrentAuthResponse) -> Vec<WhoamiTableRow> {
             rows.push(row("Workspace Slug", &data.workspace.slug));
 
             if let Some(access) = &data.access {
-                rows.push(row("Project Count", &access.project_count.to_string()));
+                rows.push(row("Vault Count", &access.project_count.to_string()));
 
                 if let Some(workspace_access) = &access.workspace {
                     push_permissions(
@@ -160,12 +158,12 @@ fn whoami_table_rows(auth: &CurrentAuthResponse) -> Vec<WhoamiTableRow> {
                     );
                     push_permissions(
                         &mut rows,
-                        "Created Project Permissions",
+                        "Created Vault Permissions",
                         workspace_access.created_project_permissions.as_ref(),
                     );
                     push_permissions(
                         &mut rows,
-                        "Created Environment Permissions",
+                        "Created Vault Resource Permissions",
                         workspace_access.created_environment_permissions.as_ref(),
                     );
                 }

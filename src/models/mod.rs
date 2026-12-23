@@ -12,4 +12,5 @@ pub mod scope;
 pub mod secrets;
 pub mod shared;
 pub mod validation;
+pub mod vaults;
 pub mod webhooks;

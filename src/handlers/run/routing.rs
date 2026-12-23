@@ -327,6 +327,7 @@ mod tests {
             name: "TOKEN".to_owned(),
             source,
             source_name: "TOKEN".to_owned(),
+            source_path: None,
             hosts: vec![host.to_owned()],
             rules: Vec::new(),
             header: "authorization".to_owned(),

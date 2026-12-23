@@ -109,7 +109,7 @@ impl std::fmt::Display for CurrentAuthResponse {
                 Ok(())
             }
             CurrentAuthResponse::EnvironmentAccount { data } => {
-                let message = "Authenticated as Environment Account:".blue_bold_if_tty();
+                let message = "Authenticated as Vault API Key:".blue_bold_if_tty();
                 writeln!(f, "{}", message)?;
                 write!(f, "{}", data)?;
                 Ok(())
@@ -174,7 +174,7 @@ impl std::fmt::Display for AuthedEnvironmentAccountData {
             2,
             &format!("{} {}", "Name:".blue_bold_if_tty(), self.name),
         )?;
-        write_indented(f, 2, &"Project:".blue_bold_if_tty())?;
+        write_indented(f, 2, &"Vault:".blue_bold_if_tty())?;
         write_indented(
             f,
             4,
@@ -184,25 +184,6 @@ impl std::fmt::Display for AuthedEnvironmentAccountData {
             f,
             4,
             &format!("{} {}", "Name:".blue_bold_if_tty(), self.project.name),
-        )?;
-        write_indented(f, 4, &"Environment:".blue_bold_if_tty())?;
-        write_indented(
-            f,
-            6,
-            &format!(
-                "{} {}",
-                "ID:".blue_bold_if_tty(),
-                self.project.environment.id
-            ),
-        )?;
-        write_indented(
-            f,
-            6,
-            &format!(
-                "{} {}",
-                "Name:".blue_bold_if_tty(),
-                self.project.environment.name
-            ),
         )?;
         write_indented(f, 2, &"Workspace:".blue_bold_if_tty())?;
         write_indented(
@@ -268,7 +249,7 @@ impl std::fmt::Display for AuthedServiceAccountData {
                 4,
                 &format!(
                     "{} {}",
-                    "Project Count:".blue_bold_if_tty(),
+                    "Vault Count:".blue_bold_if_tty(),
                     access.project_count
                 ),
             )?;
@@ -294,7 +275,7 @@ impl std::fmt::Display for AuthedServiceAccountData {
                 }
 
                 if let Some(created_project_permissions) = &workspace.created_project_permissions {
-                    write_indented(f, 6, &"Created Project Permissions:".blue_bold_if_tty())?;
+                    write_indented(f, 6, &"Created Vault Permissions:".blue_bold_if_tty())?;
                     for (key, value) in created_project_permissions {
                         write_indented(
                             f,
@@ -311,7 +292,11 @@ impl std::fmt::Display for AuthedServiceAccountData {
                 if let Some(created_environment_permissions) =
                     &workspace.created_environment_permissions
                 {
-                    write_indented(f, 6, &"Created Environment Permissions:".blue_bold_if_tty())?;
+                    write_indented(
+                        f,
+                        6,
+                        &"Created Vault Resource Permissions:".blue_bold_if_tty(),
+                    )?;
                     for (key, value) in created_environment_permissions {
                         write_indented(
                             f,

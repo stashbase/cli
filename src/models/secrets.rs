@@ -484,37 +484,23 @@ impl SecretsSearchEnvironmentVecExt for Vec<SecretsSearchEnvironment> {
 pub struct ProjectSecretSearchedByNameTable {
     #[tabled(rename = "Value")]
     pub secret_value: String,
-
-    #[tabled(rename = "Environments")]
-    pub environments: String,
 }
 
 impl From<ProjectSecretSearchedByName> for ProjectSecretSearchedByNameTable {
     fn from(secret: ProjectSecretSearchedByName) -> Self {
-        let environments_str = secret.environments.get_names_ids_string();
-
         Self {
             secret_value: secret.value.display(),
-            environments: environments_str,
         }
     }
 }
 
 impl Display for ProjectSecretSearchedByName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let environments_str = self.environments.get_names_ids_string();
-
         writeln!(
             f,
             "{} {}",
             "Secret value:".blue_bold_if_tty(),
             self.value.display()
-        )?;
-        writeln!(
-            f,
-            "{} {}",
-            "Environments:".blue_bold_if_tty(),
-            environments_str
         )?;
 
         Ok(())
@@ -532,33 +518,17 @@ pub struct ProjectSecretSearchedByValue {
 pub struct ProjectSecretSearchedByValueTable {
     #[tabled(rename = "Name")]
     pub name: String,
-
-    #[tabled(rename = "Environments")]
-    pub environments: String,
 }
 
 impl From<ProjectSecretSearchedByValue> for ProjectSecretSearchedByValueTable {
     fn from(secret: ProjectSecretSearchedByValue) -> Self {
-        let environments_str = secret.environments.get_names_ids_string();
-
-        Self {
-            name: secret.name,
-            environments: environments_str,
-        }
+        Self { name: secret.name }
     }
 }
 
 impl Display for ProjectSecretSearchedByValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let environments_str = self.environments.get_names_ids_string();
-
         writeln!(f, "{} {}", "Secret name:".blue_bold_if_tty(), self.name)?;
-        writeln!(
-            f,
-            "{} {}",
-            "Environments:".blue_bold_if_tty(),
-            environments_str
-        )?;
 
         Ok(())
     }
@@ -594,17 +564,12 @@ pub struct WorkspaceSecretSearchedByNameTable {
     #[tabled(rename = "Value")]
     pub secret_value: String,
 
-    #[tabled(rename = "Project")]
+    #[tabled(rename = "Vault")]
     pub project: String,
-
-    #[tabled(rename = "Environments")]
-    pub environments: String,
 }
 
 impl Display for WorkspaceSecretSearchedByName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let environments_str = self.project.environments.get_names_ids_string();
-
         writeln!(
             f,
             "{} {}",
@@ -614,14 +579,8 @@ impl Display for WorkspaceSecretSearchedByName {
         writeln!(
             f,
             "{} {}",
-            "Project:".blue_bold_if_tty(),
+            "Vault:".blue_bold_if_tty(),
             self.project.get_name_id_string()
-        )?;
-        writeln!(
-            f,
-            "{} {}",
-            "Environments:".blue_bold_if_tty(),
-            environments_str
         )?;
 
         Ok(())
@@ -632,12 +591,10 @@ impl From<WorkspaceSecretSearchedByName> for WorkspaceSecretSearchedByNameTable 
     fn from(secret: WorkspaceSecretSearchedByName) -> Self {
         let value_str = secret.value.display();
         let project_str = secret.project.get_name_id_string();
-        let environments_str = secret.project.environments.get_names_ids_string();
 
         Self {
             project: project_str,
             secret_value: value_str,
-            environments: environments_str,
         }
     }
 }
@@ -653,16 +610,9 @@ pub struct WorkspaceSecretSearchedByValue {
 impl Display for WorkspaceSecretSearchedByValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let project_str = self.project.get_name_id_string();
-        let environments_str = self.project.environments.get_names_ids_string();
 
         writeln!(f, "{} {}", "Secret name:".blue_bold_if_tty(), self.name)?;
-        writeln!(f, "{} {}", "Project:".blue_bold_if_tty(), project_str)?;
-        writeln!(
-            f,
-            "{} {}",
-            "Environments:".blue_bold_if_tty(),
-            environments_str
-        )?;
+        writeln!(f, "{} {}", "Vault:".blue_bold_if_tty(), project_str)?;
 
         Ok(())
     }
@@ -674,22 +624,17 @@ pub struct WorkspaceSecretSearchedByValueTable {
     #[tabled(rename = "Name")]
     pub name: String,
 
-    #[tabled(rename = "Project")]
+    #[tabled(rename = "Vault")]
     pub project: String,
-
-    #[tabled(rename = "Environments")]
-    pub environments: String,
 }
 
 impl From<WorkspaceSecretSearchedByValue> for WorkspaceSecretSearchedByValueTable {
     fn from(secret: WorkspaceSecretSearchedByValue) -> Self {
         let project_str = secret.project.get_name_id_string();
-        let environments_str = secret.project.environments.get_names_ids_string();
 
         Self {
             name: secret.name,
             project: project_str,
-            environments: environments_str,
         }
     }
 }
