@@ -109,7 +109,7 @@ impl std::fmt::Display for CurrentAuthResponse {
                 Ok(())
             }
             CurrentAuthResponse::EnvironmentAccount { data } => {
-                let message = "Authenticated as Vault API Key:".blue_bold_if_tty();
+                let message = "Authenticated with vault API key:".blue_bold_if_tty();
                 writeln!(f, "{}", message)?;
                 write!(f, "{}", data)?;
                 Ok(())
