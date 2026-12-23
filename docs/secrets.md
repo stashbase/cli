@@ -62,11 +62,11 @@ stashbase environments list -p <PROJECT>
 # List secrets in a project/environment
 stashbase secrets list -p <PROJECT> -e <ENVIRONMENT>
 
-# Export an environment schema (names and metadata, no values)
-stashbase secrets schema pull --project <PROJECT> --environment <ENVIRONMENT>
+# Export a vault schema (names and metadata, no values)
+stashbase secrets schema pull --vault <VAULT>
 ```
 
-The schema export writes `env.schema.yaml` with project/environment metadata and secret names, never values or IDs. Use `--output <PATH>` for a different location.
+The schema export writes `env.schema.yaml` with vault metadata and secret names, never values or IDs. Use `--output <PATH>` for a different location.
 
 ## Run Commands with Injected Secrets
 

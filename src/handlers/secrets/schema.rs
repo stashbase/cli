@@ -4,10 +4,9 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
 use crate::{
-    api::{environments, projects, secrets},
+    api::{projects, secrets},
     models::{
         api_client::{GetRequestApiResponse, OutputError},
-        environments::Environment,
         projects::SingleProject,
         secrets::SecretMetadataListResponse,
     },
@@ -25,21 +24,12 @@ pub struct HandlePullSecretSchemaArgs {
 
 #[derive(Serialize)]
 struct SecretSchemaExport {
-    project: SchemaProject,
-    environment: SchemaEnvironment,
+    vault: SchemaVault,
     secrets: Vec<SchemaSecret>,
 }
 
 #[derive(Serialize)]
-struct SchemaProject {
-    id: String,
-    name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
-}
-
-#[derive(Serialize)]
-struct SchemaEnvironment {
+struct SchemaVault {
     id: String,
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -71,29 +61,16 @@ pub async fn handle_pull_secret_schema(args: HandlePullSecretSchemaArgs) -> Resu
     let project: SingleProject = parse_response(api_response(
         projects::get_project(args.api_key.clone(), args.project.clone()).await,
     )?)?;
-    let environment: Environment = parse_response(api_response(
-        environments::get(
-            args.api_key.clone(),
-            Some(args.project.clone()),
-            Some(args.environment.clone()),
-        )
-        .await,
-    )?)?;
     let secret_metadata: SecretMetadataListResponse = parse_response(api_response(
         secrets::list_secret_metadata(args.api_key, Some(args.project), Some(args.environment))
             .await,
     )?)?;
 
     let export = SecretSchemaExport {
-        project: SchemaProject {
+        vault: SchemaVault {
             id: project.id,
             name: project.name,
             description: non_empty(project.description),
-        },
-        environment: SchemaEnvironment {
-            id: environment.id,
-            name: environment.name,
-            description: non_empty(environment.description),
         },
         secrets: secret_metadata
             .secrets
@@ -152,17 +129,14 @@ fn non_empty(value: Option<String>) -> Option<String> {
 }
 
 fn serialize_schema_yaml(export: &SecretSchemaExport) -> Result<String> {
-    let project = indent_yaml(&serde_yaml::to_string(&export.project)?);
-    let environment = indent_yaml(&serde_yaml::to_string(&export.environment)?);
+    let vault = indent_yaml(&serde_yaml::to_string(&export.vault)?);
     let secrets = if export.secrets.is_empty() {
         "secrets: []\n".to_owned()
     } else {
         format!("secrets:\n{}", serialize_secrets_yaml(&export.secrets)?)
     };
 
-    Ok(format!(
-        "project:\n{project}\nenvironment:\n{environment}\n{secrets}"
-    ))
+    Ok(format!("vault:\n{vault}\n{secrets}"))
 }
 
 fn indent_yaml(yaml: &str) -> String {
@@ -231,15 +205,10 @@ mod tests {
         )
         .unwrap();
         let export = SecretSchemaExport {
-            project: SchemaProject {
-                id: "project_123".to_owned(),
+            vault: SchemaVault {
+                id: "vault_123".to_owned(),
                 name: "api".to_owned(),
                 description: Some("Main customer API.".to_owned()),
-            },
-            environment: SchemaEnvironment {
-                id: "environment_456".to_owned(),
-                name: "production".to_owned(),
-                description: Some("Customer-facing environment.".to_owned()),
             },
             secrets: secret_metadata
                 .secrets
@@ -253,14 +222,13 @@ mod tests {
 
         let yaml = serialize_schema_yaml(&export).unwrap();
         assert!(yaml.contains("name: api"));
-        assert!(yaml.contains("id: project_123"));
-        assert!(yaml.contains("id: environment_456"));
+        assert!(yaml.contains("id: vault_123"));
+        assert!(!yaml.contains("environment"));
         assert!(yaml.contains("name: STRIPE_SECRET_KEY"));
         assert!(!yaml.contains("sk_live_secret_value"));
         assert!(!yaml.contains("created_at"));
         assert!(!yaml.contains("version:"));
-        assert!(yaml.contains("Main customer API.\n\nenvironment:"));
-        assert!(yaml.contains("Customer-facing environment.\n\nsecrets:"));
+        assert!(yaml.contains("Main customer API.\n\nsecrets:"));
         assert!(
             yaml.contains("comment: Used to create payments and refunds.\n\n- name: SENTRY_DSN")
         );
