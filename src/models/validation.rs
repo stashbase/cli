@@ -493,11 +493,11 @@ impl CmdArgInputValidationError {
         match self {
             CmdArgInputValidationError::MissingProject => (
                 "Vault not specified.",
-                "Use '--vault' (or '-p/--project') to specify the vault.",
+                "Use '--vault' to specify the vault.",
             ),
             CmdArgInputValidationError::DuplicateProject => (
                 "Vault specified multiple times.",
-                "Use '--vault' (or '-p/--project') only once.",
+                "Use '--vault' only once.",
             ),
             CmdArgInputValidationError::MissingEnvironment => (
                 "Vault not specified.",
@@ -518,7 +518,7 @@ impl CmdArgInputValidationError {
             ),
             CmdArgInputValidationError::ConflictingScopeAndProjectEnvironment => (
                 "Cannot use --scope=vault with --vault.",
-                "The API key already belongs to one vault. Remove --vault (or -p/--project and -e/--environment)."
+                "The API key already belongs to one vault. Remove --vault.",
             ),
             CmdArgInputValidationError::DuplicateScope => (
                 "Scope specified multiple times.",
