@@ -1,6 +1,6 @@
 use clap::{Args, Subcommand, ValueEnum};
 
-use super::{config::OutputFormat, projects::SortBy, shared::Order};
+use super::{config::OutputFormat, shared::Order};
 
 #[derive(Debug, Args)]
 #[command(override_usage = "vaults <COMMAND> [OPTIONS]")]
@@ -41,13 +41,13 @@ pub enum VaultSortBy {
     UpdatedAt,
 }
 
-impl From<VaultSortBy> for SortBy {
-    fn from(sort_by: VaultSortBy) -> Self {
-        match sort_by {
-            VaultSortBy::Name => SortBy::Name,
-            VaultSortBy::CreatedAt => SortBy::CreatedAt,
-            VaultSortBy::UpdatedAt => SortBy::UpdatedAt,
-        }
+impl std::fmt::Display for VaultSortBy {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            VaultSortBy::Name => "name",
+            VaultSortBy::CreatedAt => "created_at",
+            VaultSortBy::UpdatedAt => "updated_at",
+        })
     }
 }
 

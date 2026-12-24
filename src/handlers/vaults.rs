@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use crate::{
-    api::projects,
+    api::vaults,
     cmd::{
         config::OutputFormat,
         vaults::{ListVaults, VaultCommands, VaultSubcommand},
@@ -15,9 +15,8 @@ use crate::{
         api_client::{
             DeleteRequestApiResponse, GetRequestApiResponse, OutputError, RequestApiOptionResponse,
         },
-        projects::{CreateProjectPayload, UpdateProjectPayload},
         validation::{InputValidationError, ProjectInputValidationError},
-        vaults::{Vault, VaultList, VaultTableRow},
+        vaults::{CreateVaultPayload, UpdateVaultPayload, Vault, VaultList, VaultTableRow},
     },
     utils::{
         interaction,
@@ -129,9 +128,7 @@ pub async fn handle_vault_commands(
             let format = get_output_format(raw_output, default_output_format, args.format);
             let output = output(format == OutputFormat::Json);
             output.check(validate_project_identifier(&args.identifier, true))?;
-            let text = output
-                .send(projects::get_project(api_key, args.identifier))
-                .await?;
+            let text = output.send(vaults::get(api_key, args.identifier)).await?;
             let vault = output.parse::<Vault>(&text)?;
             match format {
                 OutputFormat::Plain => print!("{vault}"),
@@ -145,14 +142,11 @@ pub async fn handle_vault_commands(
         VaultSubcommand::Create(args) => {
             let output = output(raw_output);
             output.check(validate_new_vault(&args.name, args.description.as_deref()))?;
-            let data = CreateProjectPayload {
+            let data = CreateVaultPayload {
                 name: args.name,
                 description: args.description,
-                create_default_environment: Some(true),
             };
-            let text = output
-                .send(projects::create_project(api_key, &data))
-                .await?;
+            let text = output.send(vaults::create(api_key, &data)).await?;
             let vault = output.parse::<Vault>(&text)?;
             if raw_output {
                 println!("{}", get_formatted_json_string(&vault, true)?);
@@ -171,12 +165,12 @@ pub async fn handle_vault_commands(
             if !args.force && interaction::confirm_opt("Are you sure?") != Some(true) {
                 return Ok(());
             }
-            let data = UpdateProjectPayload {
+            let data = UpdateVaultPayload {
                 name: args.new_name,
                 description: args.description,
             };
             output
-                .send(projects::update_project(api_key, args.identifier, &data))
+                .send(vaults::update(api_key, args.identifier, &data))
                 .await?;
             output.done("Vault updated.");
             Ok(())
@@ -196,7 +190,7 @@ pub async fn handle_vault_commands(
                 }
             }
             output
-                .send(projects::delete_project(api_key, args.identifier))
+                .send(vaults::delete(api_key, args.identifier))
                 .await?;
             output.done("Vault deleted.");
             Ok(())
@@ -209,10 +203,7 @@ pub async fn handle_vault_commands(
             let output = output(raw_output);
             output.check(validate_project_identifier(&args.identifier, true))?;
             let text = output
-                .send(projects::get_project_dashboard_url(
-                    api_key,
-                    args.identifier,
-                ))
+                .send(vaults::get_dashboard_url(api_key, Some(args.identifier)))
                 .await?;
             let url = output.parse::<DashboardUrl>(&text)?.dashboard_url;
             if !silent {
@@ -246,10 +237,10 @@ async fn list(api_key: String, args: ListVaults, format: OutputFormat, silent: b
     }
 
     let text = output
-        .send(projects::list_projects(
+        .send(vaults::list(
             api_key,
             args.search,
-            args.sort_by.map(Into::into),
+            args.sort_by,
             args.order,
             args.page,
             args.page_size,

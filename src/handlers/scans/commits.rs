@@ -10,8 +10,8 @@ use crate::{
         api_client::{GenericOutputError, OutputError, RequestApiOptionResponse},
         scans::{
             CommitChanges, CommitsScanResponse, DiffHunk, DiffProcessingState, FileHunks,
-            IgnoredSecretsPayload, MatchConfigPayload, ProjectContextConfigPayload,
-            ScanCommitChangesPayload, ScanConfig, ScanOutputJson, SCAN_RESTRICTED_ENV,
+            IgnoredSecretsPayload, MatchConfigPayload, ScanCommitChangesPayload, ScanConfig,
+            ScanOutputJson, SCAN_RESTRICTED_ENV,
         },
         validation::{InputValidationError, ScanInputValidationError},
     },
@@ -234,7 +234,7 @@ pub async fn handle_scan_unpushed_commit_hunks(
 
     let match_config = config.match_config.clone();
 
-    let all_environments = match_environments
+    let has_environments = match_environments
         .into_iter()
         .chain(
             match_config
@@ -244,13 +244,8 @@ pub async fn handle_scan_unpushed_commit_hunks(
                 .flatten()
                 .cloned(),
         )
-        .collect::<Vec<_>>();
-
-    let unique_environments = all_environments
-        .into_iter()
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+        .next()
+        .is_some();
 
     let project_identifier = match match_project {
         Some(p) => Some(p),
@@ -260,7 +255,7 @@ pub async fn handle_scan_unpushed_commit_hunks(
         },
     };
 
-    if unique_environments.len() > 0 && project_identifier.is_none() {
+    if has_environments && project_identifier.is_none() {
         let error = ScanInputValidationError::MissingMatchProjectIdentifier;
         let input_error = InputValidationError::Scan(error);
         let error_output = input_error.format_error_output(json_format)?;
@@ -274,7 +269,7 @@ pub async fn handle_scan_unpushed_commit_hunks(
         std::process::exit(1);
     }
 
-    let mut project_context_config: Option<ProjectContextConfigPayload> = None;
+    let mut match_payload: Option<MatchConfigPayload> = None;
 
     if let Some(project) = project_identifier {
         if !project.trim().is_empty() {
@@ -290,24 +285,13 @@ pub async fn handle_scan_unpushed_commit_hunks(
 
                 std::process::exit(1);
             } else {
-                let envs = match unique_environments.is_empty() {
-                    true => None,
-                    false => Some(unique_environments),
-                };
-
-                project_context_config = Some(ProjectContextConfigPayload {
-                    identifier: project,
-                    environments: envs,
-                });
+                match_payload = Some(MatchConfigPayload { vault: project });
             }
         }
     }
 
     let data = ScanCommitChangesPayload {
-        match_config: match project_context_config {
-            Some(c) => Some(MatchConfigPayload { project: Some(c) }),
-            None => None,
-        },
+        match_config: match_payload,
         commits: unpushed_commit_hunks,
         ignored_secrets: match ignored_secrets_payload.is_empty() {
             true => None,

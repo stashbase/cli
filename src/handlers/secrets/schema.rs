@@ -4,11 +4,11 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
 use crate::{
-    api::{projects, secrets},
+    api::{secrets, vaults},
     models::{
         api_client::{GetRequestApiResponse, OutputError},
-        projects::SingleProject,
         secrets::SecretMetadataListResponse,
+        vaults::Vault,
     },
     utils::interaction,
 };
@@ -58,8 +58,8 @@ pub async fn handle_pull_secret_schema(args: HandlePullSecretSchemaArgs) -> Resu
         }
     }
 
-    let project: SingleProject = parse_response(api_response(
-        projects::get_project(args.api_key.clone(), args.project.clone()).await,
+    let vault: Vault = parse_response(api_response(
+        vaults::get(args.api_key.clone(), args.project.clone()).await,
     )?)?;
     let secret_metadata: SecretMetadataListResponse = parse_response(api_response(
         secrets::list_secret_metadata(args.api_key, Some(args.project), Some(args.environment))
@@ -68,9 +68,9 @@ pub async fn handle_pull_secret_schema(args: HandlePullSecretSchemaArgs) -> Resu
 
     let export = SecretSchemaExport {
         vault: SchemaVault {
-            id: project.id,
-            name: project.name,
-            description: non_empty(project.description),
+            id: vault.id,
+            name: vault.name,
+            description: non_empty(vault.description),
         },
         secrets: secret_metadata
             .secrets

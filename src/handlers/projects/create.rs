@@ -64,11 +64,7 @@ pub async fn handle_create_project(
 
     debug!("creating project...:");
 
-    let data = CreateProjectPayload {
-        name,
-        description,
-        create_default_environment: None,
-    };
+    let data = CreateProjectPayload { name, description };
 
     let spinner = if !silent {
         Some(request_spinner())

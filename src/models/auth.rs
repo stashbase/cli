@@ -29,45 +29,37 @@ pub struct AuthedUserResponse {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ProjectData {
-    pub id: String,
-    pub name: String,
-    pub environment: EnvironmentData,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct EnvironmentData {
+pub struct VaultData {
     pub id: String,
     pub name: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct AuthedEnvironmentAccountData {
+pub struct AuthedVaultApiKeyData {
     pub id: String,
     pub name: String,
     pub workspace: WorkspaceData,
-    pub project: ProjectData,
+    pub vault: VaultData,
     pub permissions: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct AuthedEnvironmentAccountResponse {
+pub struct AuthedVaultApiKeyResponse {
     #[serde(rename = "type")]
-    pub type_field: String, // always "environment_account"
-    pub data: AuthedEnvironmentAccountData,
+    pub type_field: String, // always "vault_api_key"
+    pub data: AuthedVaultApiKeyData,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ServiceAccountWorkspaceAccess {
     pub permissions: Option<HashMap<String, Vec<String>>>,
-    pub created_project_permissions: Option<HashMap<String, Vec<String>>>,
-    pub created_environment_permissions: Option<HashMap<String, Vec<String>>>,
+    pub created_vault_permissions: Option<HashMap<String, Vec<String>>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ServiceAccountAccess {
     pub workspace: Option<ServiceAccountWorkspaceAccess>,
-    pub project_count: i64,
+    pub vault_count: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -89,7 +81,7 @@ pub struct AuthedServiceAccountResponse {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CurrentAuthResponse {
     User { data: AuthedUserData },
-    EnvironmentAccount { data: AuthedEnvironmentAccountData },
+    VaultApiKey { data: AuthedVaultApiKeyData },
     ServiceAccount { data: AuthedServiceAccountData },
 }
 
@@ -108,7 +100,7 @@ impl std::fmt::Display for CurrentAuthResponse {
                 write!(f, "{}", data)?;
                 Ok(())
             }
-            CurrentAuthResponse::EnvironmentAccount { data } => {
+            CurrentAuthResponse::VaultApiKey { data } => {
                 let message = "Authenticated with vault API key:".blue_bold_if_tty();
                 writeln!(f, "{}", message)?;
                 write!(f, "{}", data)?;
@@ -166,7 +158,7 @@ impl std::fmt::Display for AuthedUserData {
     }
 }
 
-impl std::fmt::Display for AuthedEnvironmentAccountData {
+impl std::fmt::Display for AuthedVaultApiKeyData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write_indented(f, 2, &format!("{} {}", "ID:".blue_bold_if_tty(), self.id))?;
         write_indented(
@@ -178,12 +170,12 @@ impl std::fmt::Display for AuthedEnvironmentAccountData {
         write_indented(
             f,
             4,
-            &format!("{} {}", "ID:".blue_bold_if_tty(), self.project.id),
+            &format!("{} {}", "ID:".blue_bold_if_tty(), self.vault.id),
         )?;
         write_indented(
             f,
             4,
-            &format!("{} {}", "Name:".blue_bold_if_tty(), self.project.name),
+            &format!("{} {}", "Name:".blue_bold_if_tty(), self.vault.name),
         )?;
         write_indented(f, 2, &"Workspace:".blue_bold_if_tty())?;
         write_indented(
@@ -250,7 +242,7 @@ impl std::fmt::Display for AuthedServiceAccountData {
                 &format!(
                     "{} {}",
                     "Vault Count:".blue_bold_if_tty(),
-                    access.project_count
+                    access.vault_count
                 ),
             )?;
 
@@ -274,30 +266,9 @@ impl std::fmt::Display for AuthedServiceAccountData {
                     write_indented(f, 8, "None")?;
                 }
 
-                if let Some(created_project_permissions) = &workspace.created_project_permissions {
+                if let Some(created_vault_permissions) = &workspace.created_vault_permissions {
                     write_indented(f, 6, &"Created Vault Permissions:".blue_bold_if_tty())?;
-                    for (key, value) in created_project_permissions {
-                        write_indented(
-                            f,
-                            8,
-                            &format!(
-                                "{} {}",
-                                format!("{}:", key).blue_bold_if_tty(),
-                                value.join(", ")
-                            ),
-                        )?;
-                    }
-                }
-
-                if let Some(created_environment_permissions) =
-                    &workspace.created_environment_permissions
-                {
-                    write_indented(
-                        f,
-                        6,
-                        &"Created Vault Resource Permissions:".blue_bold_if_tty(),
-                    )?;
-                    for (key, value) in created_environment_permissions {
+                    for (key, value) in created_vault_permissions {
                         write_indented(
                             f,
                             8,

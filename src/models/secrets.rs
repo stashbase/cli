@@ -423,7 +423,6 @@ impl SecretValueDisplay for SecretSearchedValue {
 pub struct ProjectSecretSearchedByName {
     #[serde(rename = "secret_value", skip_serializing_if = "Option::is_none")]
     pub value: SecretSearchedValue,
-    pub environments: Vec<SecretsSearchEnvironment>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -511,7 +510,6 @@ impl Display for ProjectSecretSearchedByName {
 pub struct ProjectSecretSearchedByValue {
     #[serde(rename = "secret_name")]
     pub name: String,
-    pub environments: Vec<SecretsSearchEnvironment>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Tabled)]

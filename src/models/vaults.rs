@@ -23,6 +23,21 @@ pub struct Vault {
     pub updated_at: String,
 }
 
+#[derive(Debug, Serialize)]
+pub struct CreateVaultPayload {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UpdateVaultPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct VaultList {
     pub data: Vec<Vault>,

@@ -572,7 +572,7 @@ pub fn update_findings_with_file_matches(
             let matched_secrets = finding
                 .matched_secrets
                 .get_or_insert_with(|| MatchedSecrets {
-                    project: None,
+                    vault: None,
                     files: Some(Vec::new()),
                 });
 
