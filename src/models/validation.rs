@@ -965,7 +965,7 @@ impl LoadEnvironmentInputValidationError {
                 vec![]
             ),
             LoadEnvironmentInputValidationError::FileArgWithInline => (
-                "Cannot use '--file' flag and '-p' or '-e' flag at the same time.",
+                "Cannot use '--file' and '--vault' at the same time.",
                 None,
                 vec![]
             ),
