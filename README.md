@@ -187,7 +187,7 @@ methods = ["GET"]
 paths = ["/repos/my-org/*"]
 ```
 
-The agent gets a placeholder. The [Agent Proxy](docs/agent-proxy.md) swaps in the real token only for requests that match the rules, so this one can read from `my-org` and nothing else. With an account, the values can come from [a shared project](#secrets-and-teams) instead of a file.
+The agent gets a placeholder. The [Agent Proxy](docs/agent-proxy.md) swaps in the real token only for requests that match the rules, so this one can read from `my-org` and nothing else. With an account, the values can come from [a shared vault](#secrets-and-teams) instead of a file.
 
 ### MCP tools
 
