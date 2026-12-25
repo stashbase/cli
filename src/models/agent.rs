@@ -639,6 +639,26 @@ pub struct AgentBindingProfile {
     pub value_template: Option<String>,
 }
 
+impl AgentProfile {
+    /// The secret a binding reads, with the profile's own vault left out, so `NAME` and
+    /// `own-vault/NAME` compare equal. They stay apart when the profile has a file, because only
+    /// `NAME` can come from it.
+    pub fn resolved_source<'a>(
+        &self,
+        name: &'a str,
+        binding: &'a AgentBindingProfile,
+    ) -> SecretSource<'a> {
+        let source = binding.source(name);
+        if self.file.is_none() && source.vault == self.secrets.project.as_deref() {
+            return SecretSource {
+                vault: None,
+                ..source
+            };
+        }
+        source
+    }
+}
+
 impl AgentBindingProfile {
     /// The secret this binding reads: `NAME` from the profile's own vault, or `vault/NAME`.
     pub fn source<'a>(&'a self, binding_name: &'a str) -> SecretSource<'a> {
@@ -647,7 +667,7 @@ impl AgentBindingProfile {
 }
 
 /// A `from` reference in `[secrets.*]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SecretSource<'a> {
     /// Set when the secret is in another vault than the profile's own.
     pub vault: Option<&'a str>,

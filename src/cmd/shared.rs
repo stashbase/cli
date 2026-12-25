@@ -121,6 +121,25 @@ pub fn try_get_project_environment(
     Ok((project, environment))
 }
 
+/// A vault API key already belongs to one vault, so a vault named next to `--scope=vault` would be
+/// ignored and the command would run on the key's own vault instead.
+pub fn ensure_no_vault_with_vault_scope(
+    scope: Option<&Scope>,
+    root: (Option<&str>, Option<&str>),
+    subcommand: (Option<&str>, Option<&str>),
+) -> Result<(), InputValidationError> {
+    let names_vault =
+        root.0.is_some() || root.1.is_some() || subcommand.0.is_some() || subcommand.1.is_some();
+
+    if scope == Some(&Scope::Vault) && names_vault {
+        return Err(InputValidationError::CmdArgs(
+            CmdArgInputValidationError::ConflictingScopeAndProjectEnvironment,
+        ));
+    }
+
+    Ok(())
+}
+
 pub fn try_get_scope(
     root_scope: Option<&Scope>,
     subcommand_scope: Option<&Scope>,

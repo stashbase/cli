@@ -465,8 +465,13 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
         ));
     }
 
+    // A vault also fills in `project`, so name the field the user wrote.
+    let source_field = match profile.secrets.vault {
+        Some(_) => "vault",
+        None => "project",
+    };
     for (name, value) in [
-        ("project", profile.secrets.project.as_deref()),
+        (source_field, profile.secrets.project.as_deref()),
         ("environment", profile.secrets.environment.as_deref()),
         ("file", profile.file.as_deref()),
     ] {
@@ -549,7 +554,7 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
         }
     }
 
-    let mut bindings: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut bindings: HashMap<crate::models::agent::SecretSource, Vec<&str>> = HashMap::new();
     let mut child_envs: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut placeholders: HashMap<&str, Vec<&str>> = HashMap::new();
     for name in profile.secrets.bindings.keys() {
@@ -614,7 +619,10 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
                 ));
             }
         }
-        bindings.entry(source).or_default().push(target);
+        bindings
+            .entry(profile.resolved_source(target, secret))
+            .or_default()
+            .push(target);
 
         if secret.hosts.is_empty() && secret.rules.is_empty() {
             checks.push(fail(
@@ -661,7 +669,8 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
             checks.push(fail(
                 "Secret bindings",
                 format!(
-                    "Source secret '{source}' is bound to more than one child variable: {}.",
+                    "Source secret '{}' is bound to more than one child variable: {}.",
+                    source.name,
                     targets.join(", ")
                 ),
             ));

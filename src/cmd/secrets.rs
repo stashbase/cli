@@ -11,7 +11,10 @@ use super::{
     config::SecretsOutputFormat,
     pull::PullCommand,
     push::PushCommand,
-    shared::{try_get_project_environment, try_get_scope, SharedProjectEnvArgs, SharedScopeArgs},
+    shared::{
+        ensure_no_vault_with_vault_scope, try_get_project_environment, try_get_scope,
+        SharedProjectEnvArgs, SharedScopeArgs,
+    },
 };
 
 #[derive(Debug, Args)]
@@ -77,6 +80,11 @@ impl SecretArgs {
 
         // Use the validation function for commands that do support scope
         let resolved_scope = try_get_scope(root_scope, subcommand_scope)?;
+        ensure_no_vault_with_vault_scope(
+            resolved_scope.as_ref(),
+            (self.project(), self.environment()),
+            self.subcommand.get_project_environment(),
+        )?;
 
         // If no scope provided, default to workspace
         Ok(resolved_scope.unwrap_or(Scope::Workspace))
@@ -396,12 +404,7 @@ impl Display for SecretsFileFormat {
 #[command(override_usage = "secrets search --vault <VAULT> [OPTIONS]")]
 pub struct SearchSecrets {
     /// Vault name or id
-    #[arg(
-        short = 'v',
-        long = "vault",
-        conflicts_with = "project",
-        required_unless_present = "project"
-    )]
+    #[arg(short = 'v', long = "vault", conflicts_with = "project")]
     pub vault: Option<String>,
 
     /// Project name

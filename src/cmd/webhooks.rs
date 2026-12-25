@@ -7,7 +7,8 @@ use crate::models::{scope::Scope, validation::InputValidationError, vaults::VAUL
 use super::{
     config::OutputFormat,
     shared::{
-        try_get_project_environment, try_get_scope, Order, SharedProjectEnvArgs, SharedScopeArgs,
+        ensure_no_vault_with_vault_scope, try_get_project_environment, try_get_scope, Order,
+        SharedProjectEnvArgs, SharedScopeArgs,
     },
 };
 
@@ -60,7 +61,14 @@ impl WebhookCommand {
         let root_scope = self.scope.as_ref();
         let subcommand_scope = self.subcommand.get_scope();
 
-        try_get_scope(root_scope, subcommand_scope)
+        let scope = try_get_scope(root_scope, subcommand_scope)?;
+        ensure_no_vault_with_vault_scope(
+            scope.as_ref(),
+            (self.project(), self.environment()),
+            self.subcommand.get_project_environment(),
+        )?;
+
+        Ok(scope)
     }
 }
 

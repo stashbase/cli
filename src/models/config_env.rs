@@ -64,7 +64,7 @@ impl TryFrom<EnvConfigEntry> for EnvConfigItem {
                 return Err("an entry can't set 'vault' together with 'project' or 'environment'")
             }
             (None, Some(project), Some(environment)) => (project, environment),
-            (None, Some(_), None) => return Err("missing field `environment`"),
+            (None, Some(_), None) => return Err("use `vault` instead of `project`"),
             (None, None, _) => return Err("missing field `vault`"),
         };
         Ok(Self {

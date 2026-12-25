@@ -1250,7 +1250,13 @@ pub async fn handle_cli(args: Cli) -> Exit {
                             (secret.from.clone().unwrap_or_else(|| name.clone()), child_name)
                         })
                         .collect::<HashMap<_, _>>();
-                    if secret_bindings.len() != profile.secrets.bindings.len() {
+                    let sources = profile
+                        .secrets
+                        .bindings
+                        .iter()
+                        .map(|(name, secret)| profile.resolved_source(name, secret))
+                        .collect::<HashSet<_>>();
+                    if sources.len() != profile.secrets.bindings.len() {
                         eprintln!(
                             "Agent profile '{}' maps more than one binding to the same source secret.",
                             agent_run.profile

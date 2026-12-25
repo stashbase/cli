@@ -48,6 +48,8 @@ pub async fn handle_secrets_commands(
     silent: bool,
     default_output_format: Option<SecretsOutputFormat>,
 ) -> Result<()> {
+    let root_project = cmd.project().map(str::to_owned);
+
     if let SecretSubcommand::Search(args) = cmd.subcommand {
         // Check if scope is provided for commands that don't support it
         if cmd.scope.is_some() || args.scope.is_some() {
@@ -63,6 +65,22 @@ pub async fn handle_secrets_commands(
 
             bail!(formatted_err);
         }
+
+        let project = match (root_project, args.vault.or(args.project)) {
+            (Some(project), None) | (None, Some(project)) => project,
+            (root, _) => {
+                let error = InputValidationError::CmdArgs(match root {
+                    Some(_) => CmdArgInputValidationError::DuplicateProject,
+                    None => CmdArgInputValidationError::MissingProject,
+                });
+
+                if !silent {
+                    eprintln!();
+                }
+
+                bail!(error.format_error_output(raw_output)?);
+            }
+        };
 
         let format = match raw_output {
             true => SecretsSearchOutputFormat::Json,
@@ -84,7 +102,7 @@ pub async fn handle_secrets_commands(
             api_key,
             format,
             silent,
-            project: args.vault.or(args.project).unwrap_or_default(),
+            project,
             name: args.name,
             value: args.value,
             include_values: args.include_values,
