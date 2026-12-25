@@ -364,7 +364,7 @@ fn conflicting_scope_flags_print_the_error_and_exit_1() {
                 "--api-key",
                 "k",
             ][..],
-            "Target file is required when using environment scope",
+            "Target file is required when using vault scope",
         ),
         (
             &[
@@ -375,7 +375,7 @@ fn conflicting_scope_flags_print_the_error_and_exit_1() {
                 "--api-key",
                 "k",
             ][..],
-            "Target file is required when using environment scope",
+            "Target file is required when using vault scope",
         ),
         (
             &[
@@ -389,7 +389,7 @@ fn conflicting_scope_flags_print_the_error_and_exit_1() {
                 "--",
                 "true",
             ][..],
-            "Cannot use --scope=environment with --project",
+            "Cannot use --scope=vault with --vault",
         ),
     ] {
         check(
@@ -479,7 +479,7 @@ fn run_json_error_clears_the_loading_spinner() {
     let stderr = text(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("no secrets found"), "{stderr}");
-    assert!(!stderr.contains("Loading environment...{"), "{stderr}");
+    assert!(!stderr.contains("Loading secrets...{"), "{stderr}");
 }
 
 #[test]

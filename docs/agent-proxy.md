@@ -30,10 +30,9 @@ egress_hosts = ["api.github.com", "registry.npmjs.org"]
 deny_hosts = ["api.stashbase.dev"]
 
 [secrets]
-project = "my-project"
-environment = "development"
+vault = "my-app-development"
 
-# Each secret maps to a name in your Stashbase environment
+# Each secret maps to a name in your Stashbase vault
 [secrets.GH_TOKEN]
 [[secrets.GH_TOKEN.rules]]
 effect = "allow"

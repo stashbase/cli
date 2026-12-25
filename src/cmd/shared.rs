@@ -5,17 +5,36 @@ use clap::{Args, ValueEnum};
 use crate::models::{
     scope::Scope,
     validation::{CmdArgInputValidationError, InputValidationError},
+    vaults::VAULT_ENVIRONMENT,
 };
 
 #[derive(Debug, Args)]
 pub struct SharedProjectEnvArgs {
+    /// Vault name or id
+    #[arg(short = 'v', long = "vault", conflicts_with_all = ["project", "environment"])]
+    pub vault: Option<String>,
+
     /// Project name
-    #[arg(short = 'p', long = "project", required = false)]
+    #[arg(short = 'p', long = "project", required = false, hide = true)]
     pub project: Option<String>,
 
     /// Environment name
-    #[arg(short = 'e', long = "environment", required = false)]
+    #[arg(short = 'e', long = "environment", required = false, hide = true)]
     pub environment: Option<String>,
+}
+
+impl SharedProjectEnvArgs {
+    /// The project to send: `--vault` is a project whose one environment stays hidden.
+    pub fn project(&self) -> Option<&str> {
+        self.vault.as_deref().or(self.project.as_deref())
+    }
+
+    pub fn environment(&self) -> Option<&str> {
+        match self.vault {
+            Some(_) => Some(VAULT_ENVIRONMENT),
+            None => self.environment.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -100,6 +119,25 @@ pub fn try_get_project_environment(
     };
 
     Ok((project, environment))
+}
+
+/// A vault API key already belongs to one vault, so a vault named next to `--scope=vault` would be
+/// ignored and the command would run on the key's own vault instead.
+pub fn ensure_no_vault_with_vault_scope(
+    scope: Option<&Scope>,
+    root: (Option<&str>, Option<&str>),
+    subcommand: (Option<&str>, Option<&str>),
+) -> Result<(), InputValidationError> {
+    let names_vault =
+        root.0.is_some() || root.1.is_some() || subcommand.0.is_some() || subcommand.1.is_some();
+
+    if scope == Some(&Scope::Vault) && names_vault {
+        return Err(InputValidationError::CmdArgs(
+            CmdArgInputValidationError::ConflictingScopeAndProjectEnvironment,
+        ));
+    }
+
+    Ok(())
 }
 
 pub fn try_get_scope(

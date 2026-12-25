@@ -1,10 +1,13 @@
 use core::fmt;
 
 use colored_json::to_colored_json_auto;
+use once_cell::sync::Lazy;
 use owo_colors::OwoColorize;
+use regex::Regex;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
+use super::vaults::VAULT_ENVIRONMENT;
 use crate::utils::output::is_color_enabled;
 
 #[derive(Debug)]
@@ -51,6 +54,32 @@ pub enum ApiPath {
         path: Option<String>,
     },
     Whoami,
+    /// Vaults, by name or ID
+    Vaults(Option<String>),
+    /// The vault of a vault API key
+    CurrentVault {
+        path: Option<String>,
+    },
+}
+
+/// `/v1/vaults/<vault>/<resource>`. Config files from before vaults can still name an environment,
+/// which only the old path accepts.
+fn vault_resource_path(
+    vault: &str,
+    environment: &str,
+    resource: &str,
+    path: Option<&str>,
+) -> String {
+    let base = if environment == VAULT_ENVIRONMENT {
+        format!("v1/vaults/{vault}/{resource}")
+    } else {
+        format!("v1/projects/{vault}/environments/{environment}/{resource}")
+    };
+
+    match path {
+        Some(path) => format!("{base}/{path}"),
+        None => base,
+    }
 }
 
 impl fmt::Display for ApiPath {
@@ -72,23 +101,16 @@ impl fmt::Display for ApiPath {
                 project,
                 environment,
                 path,
-            } => match path {
-                Some(p) => write!(
-                    f,
-                    "v1/projects/{}/environments/{}/secrets/{}",
-                    project, environment, p
-                ),
-                None => write!(
-                    f,
-                    "v1/projects/{}/environments/{}/secrets",
-                    project, environment,
-                ),
-            },
+            } => write!(
+                f,
+                "{}",
+                vault_resource_path(project, environment, "secrets", path.as_deref())
+            ),
             ApiPath::SecretsEnvScope { path } => match path {
-                Some(p) => write!(f, "v1/environment/secrets/{}", p),
-                None => write!(f, "v1/environment/secrets"),
+                Some(p) => write!(f, "v1/vault/secrets/{}", p),
+                None => write!(f, "v1/vault/secrets"),
             },
-            ApiPath::Scan { path } => write!(f, "v1/scan/{}", path),
+            ApiPath::Scan { path } => write!(f, "v2/scan/{}", path),
             ApiPath::DependenciesCheck => write!(f, "v1/dependencies/check"),
             ApiPath::Workspace { path } => match path {
                 Some(p) => {
@@ -98,33 +120,30 @@ impl fmt::Display for ApiPath {
             },
 
             ApiPath::WebhooksEnvScope { path } => match path {
-                Some(p) => write!(f, "v1/environment/webhooks/{}", p),
-                None => write!(f, "v1/environment/webhooks"),
+                Some(p) => write!(f, "v1/vault/webhooks/{}", p),
+                None => write!(f, "v1/vault/webhooks"),
             },
             ApiPath::Webhooks {
                 project,
                 environment,
                 path,
-            } => match path {
-                Some(p) => {
-                    write!(
-                        f,
-                        "v1/projects/{}/environments/{}/webhooks/{}",
-                        project, environment, p
-                    )
-                }
-                None => {
-                    write!(
-                        f,
-                        "v1/projects/{}/environments/{}/webhooks",
-                        project, environment
-                    )
-                }
-            },
+            } => write!(
+                f,
+                "{}",
+                vault_resource_path(project, environment, "webhooks", path.as_deref())
+            ),
             ApiPath::SearchSecrets { project } => {
-                write!(f, "v1/projects/{}/secrets/search", project)
+                write!(f, "v1/vaults/{}/secrets/search", project)
             }
-            ApiPath::Whoami => write!(f, "v1/whoami"),
+            ApiPath::Whoami => write!(f, "v2/whoami"),
+            ApiPath::Vaults(path) => match path {
+                Some(path) => write!(f, "v1/vaults/{}", path),
+                None => write!(f, "v1/vaults"),
+            },
+            ApiPath::CurrentVault { path } => match path {
+                Some(path) => write!(f, "v1/vault/{}", path),
+                None => write!(f, "v1/vault"),
+            },
         }
     }
 }
@@ -174,14 +193,54 @@ pub struct ApiErrorResponse {
     pub error: ApiError,
 }
 
+/// The API still says project and environment in its errors; the CLI only shows vaults.
+fn vault_wording<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    static OLD_WORDS: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(
+            r"(?i)\b(?:(GitHub |Vercel )(project|environment)s?|environment variables?|(an )?(?:project environment|environment|project)(s?)( accounts?)?)\b",
+        )
+        .expect("the pattern is valid")
+    });
+
+    let text = Option::<String>::deserialize(deserializer)?;
+
+    Ok(text.map(|text| {
+        OLD_WORDS
+            .replace_all(&text, |found: &regex::Captures| {
+                let word = &found[0];
+                // someone else's project, or a variable
+                if found.get(1).is_some() || word.to_lowercase().contains("variable") {
+                    return word.to_string();
+                }
+
+                let vault = match (found.get(3), word.starts_with(char::is_uppercase)) {
+                    (Some(_), true) => "A vault",
+                    (Some(_), false) => "a vault",
+                    (None, true) => "Vault",
+                    (None, false) => "vault",
+                };
+                let account = match found.get(5).map(|account| account.as_str()) {
+                    Some(" accounts") => " API keys",
+                    Some(_) => " API key",
+                    None => "",
+                };
+                format!("{vault}{}{account}", &found[4])
+            })
+            .into_owned()
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ApiError {
     pub code: String,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "vault_wording")]
     pub message: Option<String>,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "vault_wording")]
     pub hint: Option<String>,
 
     #[serde(skip_serializing_if = "Option::is_none")]

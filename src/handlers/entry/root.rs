@@ -304,45 +304,56 @@ fn secret_child_name(
 pub(crate) fn remote_bindings(
     profile: &crate::models::agent::AgentProfile,
 ) -> Vec<crate::api::remote_proxy::RemoteBinding> {
-    let build_binding =
-        |name: &String, binding: &crate::models::agent::AgentBindingProfile, source| {
-            let header = binding
-                .header
-                .clone()
-                .unwrap_or_else(|| "authorization".to_owned());
-            let value_template = binding.value_template.clone().unwrap_or_else(|| {
-                if header.eq_ignore_ascii_case("authorization") {
-                    "Bearer {value}".to_owned()
-                } else {
-                    "{value}".to_owned()
-                }
-            });
-            crate::api::remote_proxy::RemoteBinding {
-                name: name.clone(),
-                source,
-                source_name: binding.from.clone().unwrap_or_else(|| name.clone()),
-                hosts: binding.hosts.clone(),
-                rules: binding
-                    .rules
-                    .iter()
-                    .cloned()
-                    .map(|mut rule| {
-                        rule.methods = rule
-                            .methods
-                            .into_iter()
-                            .map(|method| method.trim().to_ascii_uppercase())
-                            .collect();
-                        rule
-                    })
-                    .collect(),
-                header,
-                placeholder: binding
-                    .placeholder
-                    .clone()
-                    .unwrap_or_else(|| format!("${{STASHBASE_{name}}}")),
-                value_template,
+    use crate::api::remote_proxy::RemoteBindingSource;
+    let build_binding = |name: &String,
+                         binding: &crate::models::agent::AgentBindingProfile,
+                         source: RemoteBindingSource| {
+        let header = binding
+            .header
+            .clone()
+            .unwrap_or_else(|| "authorization".to_owned());
+        let value_template = binding.value_template.clone().unwrap_or_else(|| {
+            if header.eq_ignore_ascii_case("authorization") {
+                "Bearer {value}".to_owned()
+            } else {
+                "{value}".to_owned()
             }
-        };
+        });
+        crate::api::remote_proxy::RemoteBinding {
+            name: name.clone(),
+            source,
+            source_name: match source {
+                RemoteBindingSource::Secret => binding.source(name).name.to_owned(),
+                RemoteBindingSource::PersonalCredential => {
+                    binding.from.clone().unwrap_or_else(|| name.clone())
+                }
+            },
+            source_path: match source {
+                RemoteBindingSource::Secret => profile.secrets.session_path(name, binding),
+                RemoteBindingSource::PersonalCredential => None,
+            },
+            hosts: binding.hosts.clone(),
+            rules: binding
+                .rules
+                .iter()
+                .cloned()
+                .map(|mut rule| {
+                    rule.methods = rule
+                        .methods
+                        .into_iter()
+                        .map(|method| method.trim().to_ascii_uppercase())
+                        .collect();
+                    rule
+                })
+                .collect(),
+            header,
+            placeholder: binding
+                .placeholder
+                .clone()
+                .unwrap_or_else(|| format!("${{STASHBASE_{name}}}")),
+            value_template,
+        }
+    };
 
     profile
         .secrets
@@ -661,6 +672,15 @@ pub async fn handle_cli(args: Cli) -> Exit {
                     .await
                     .into_exit()
             }
+            EntityType::Vault(cmd) => crate::handlers::vaults::handle_vault_commands(
+                cmd,
+                api_key,
+                raw_output,
+                silent,
+                config.ouput_format.and_then(|o| o.general),
+            )
+            .await
+            .into_exit(),
             EntityType::Environment(cmd) => {
                 let default_output_format = match config.ouput_format {
                     Some(o) => o.general,
@@ -694,7 +714,8 @@ pub async fn handle_cli(args: Cli) -> Exit {
                 };
                 match cmd.subcommand {
                     SecretSubcommand::Push(_) | SecretSubcommand::Pull(_)
-                        if cmd.project.is_some()
+                        if cmd.vault.is_some()
+                            || cmd.project.is_some()
                             || cmd.environment.is_some()
                             || cmd.scope.is_some() =>
                     {
@@ -1229,7 +1250,13 @@ pub async fn handle_cli(args: Cli) -> Exit {
                             (secret.from.clone().unwrap_or_else(|| name.clone()), child_name)
                         })
                         .collect::<HashMap<_, _>>();
-                    if secret_bindings.len() != profile.secrets.bindings.len() {
+                    let sources = profile
+                        .secrets
+                        .bindings
+                        .iter()
+                        .map(|(name, secret)| profile.resolved_source(name, secret))
+                        .collect::<HashSet<_>>();
+                    if sources.len() != profile.secrets.bindings.len() {
                         eprintln!(
                             "Agent profile '{}' maps more than one binding to the same source secret.",
                             agent_run.profile
@@ -1402,10 +1429,14 @@ pub async fn handle_cli(args: Cli) -> Exit {
                                 (profile.secrets.project.clone(), profile.secrets.environment.clone())
                             else {
                                 anyhow::bail!(
-                                    "--remote requires [secrets] to set both 'project' and 'environment' when using [secrets.*] bindings."
+                                    "--remote requires 'vault' in [secrets] when using [secrets.*] bindings."
                                 );
                             };
-                            (Some(project), Some(environment))
+                            if profile.secrets.uses_other_vaults() {
+                                profile.secrets.session_scope()
+                            } else {
+                                (Some(project), Some(environment))
+                            }
                         };
                         // Keep ordinary egress separate from per-secret destinations. The
                         // control plane applies `egress_hosts` to uncredentialed requests and
@@ -1639,7 +1670,11 @@ pub async fn handle_cli(args: Cli) -> Exit {
                         audit_log,
                         secret_bindings: secret_bindings.clone(),
                         allow_file_override: true,
-                        only: secret_bindings.keys().cloned().collect(),
+                        only: secret_bindings
+                            .keys()
+                            .filter(|source| crate::models::agent::SecretSource::parse(source).vault.is_none())
+                            .cloned()
+                            .collect(),
                         exclude: Vec::new(),
                         set: Vec::new(),
                         set_comments: Vec::new(),
@@ -1682,8 +1717,11 @@ pub async fn handle_cli(args: Cli) -> Exit {
 
                 let args = HandleRunArgs {
                     api_key,
-                    project: run_cmd.project,
-                    environment: run_cmd.environment,
+                    environment: match run_cmd.vault {
+                        Some(_) => Some(crate::models::vaults::VAULT_ENVIRONMENT.to_owned()),
+                        None => run_cmd.environment,
+                    },
+                    project: run_cmd.vault.or(run_cmd.project),
                     command: run_cmd.command,
                     proxy: run_cmd.proxy,
                     proxy_port: run_cmd.proxy_port,
@@ -2785,6 +2823,7 @@ arguments = { mode = "draft" }
             name: "LINEAR_API_KEY".to_owned(),
             source,
             source_name: "LINEAR_API_KEY".to_owned(),
+            source_path: None,
             hosts: vec!["mcp.linear.app".to_owned()],
             rules: Vec::new(),
             header: "Authorization".to_owned(),
@@ -2847,6 +2886,7 @@ arguments = { mode = "draft" }
             name: "GH_TOKEN".to_owned(),
             source: RemoteBindingSource::Secret,
             source_name: "GH_TOKEN".to_owned(),
+            source_path: None,
             hosts: vec!["api.github.com".to_owned()],
             rules: Vec::new(),
             header: "Authorization".to_owned(),
@@ -2921,6 +2961,7 @@ arguments = { mode = "draft" }
             workspace: Default::default(),
             mcp_servers: HashMap::new(),
             secrets: AgentSecretsProfile {
+                vault: None,
                 project: Some("project".to_owned()),
                 environment: Some("environment".to_owned()),
                 bindings: HashMap::from([("GITHUB_TOKEN".to_owned(), binding(None))]),
@@ -2955,6 +2996,7 @@ arguments = { mode = "draft" }
             name: name.to_owned(),
             source,
             source_name: name.to_owned(),
+            source_path: None,
             hosts: Vec::new(),
             rules: Vec::new(),
             header: "Authorization".to_owned(),
@@ -2987,6 +3029,7 @@ arguments = { mode = "draft" }
                 name: "GH_TOKEN".to_owned(),
                 source: RemoteBindingSource::Secret,
                 source_name: "GITHUB_TOKEN".to_owned(),
+                source_path: None,
                 hosts: Vec::new(),
                 rules: Vec::new(),
                 header: "Authorization".to_owned(),
@@ -2997,6 +3040,7 @@ arguments = { mode = "draft" }
                 name: "LINEAR_API_KEY".to_owned(),
                 source: RemoteBindingSource::PersonalCredential,
                 source_name: "linear-token".to_owned(),
+                source_path: None,
                 hosts: Vec::new(),
                 rules: Vec::new(),
                 header: "Authorization".to_owned(),

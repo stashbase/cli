@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
+use super::vaults::VAULT_ENVIRONMENT;
+
 /// A trusted, user-configured capability profile for a local coding agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -484,16 +486,97 @@ pub struct AgentSandboxProfile {
 /// Project/environment-backed secret bindings. Personal credentials deliberately
 /// live outside this table because they are owned by the authenticated account.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(try_from = "AgentSecretsTable", into = "AgentSecretsTable")]
 pub struct AgentSecretsProfile {
+    /// Set when the profile names a vault. `project` and `environment` are then filled in from it,
+    /// so only code that shows the source to a user has to look at this.
+    pub vault: Option<String>,
     pub project: Option<String>,
     pub environment: Option<String>,
-    #[serde(flatten)]
     pub bindings: HashMap<String, AgentBindingProfile>,
+}
+
+/// `[secrets]` as written in a profile file.
+#[derive(Serialize, Deserialize)]
+struct AgentSecretsTable {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault: Option<String>,
+    project: Option<String>,
+    environment: Option<String>,
+    #[serde(flatten)]
+    bindings: HashMap<String, AgentBindingProfile>,
+}
+
+impl AgentSecretsProfile {
+    /// Whether any binding reads from another vault than the profile's own.
+    pub fn uses_other_vaults(&self) -> bool {
+        self.bindings
+            .iter()
+            .any(|(name, binding)| binding.source(name).vault.is_some())
+    }
+
+    /// The project and environment a remote session is limited to. A session that reads several
+    /// vaults has none, and every binding carries its full path instead.
+    pub fn session_scope(&self) -> (Option<String>, Option<String>) {
+        if self.uses_other_vaults() {
+            (None, None)
+        } else {
+            (self.project.clone(), self.environment.clone())
+        }
+    }
+
+    /// The full path the API needs for a binding when the session has no single vault.
+    pub fn session_path(&self, name: &str, binding: &AgentBindingProfile) -> Option<String> {
+        if !self.uses_other_vaults() {
+            return None;
+        }
+        let source = binding.source(name);
+        let (project, environment) = match source.vault {
+            Some(vault) => (vault, VAULT_ENVIRONMENT),
+            None => (self.project.as_deref()?, self.environment.as_deref()?),
+        };
+        Some(format!("{project}/{environment}/{}", source.name))
+    }
+}
+
+impl TryFrom<AgentSecretsTable> for AgentSecretsProfile {
+    type Error = &'static str;
+
+    fn try_from(table: AgentSecretsTable) -> Result<Self, Self::Error> {
+        let (project, environment) = match &table.vault {
+            Some(_) if table.project.is_some() || table.environment.is_some() => {
+                return Err(
+                    "[secrets] sets 'vault' together with 'project' or 'environment'; use only 'vault'",
+                );
+            }
+            Some(vault) => (Some(vault.clone()), Some(VAULT_ENVIRONMENT.to_owned())),
+            None => (table.project, table.environment),
+        };
+        Ok(Self {
+            vault: table.vault,
+            project,
+            environment,
+            bindings: table.bindings,
+        })
+    }
+}
+
+impl From<AgentSecretsProfile> for AgentSecretsTable {
+    fn from(profile: AgentSecretsProfile) -> Self {
+        let named = profile.vault.is_none();
+        Self {
+            vault: profile.vault,
+            project: profile.project.filter(|_| named),
+            environment: profile.environment.filter(|_| named),
+            bindings: profile.bindings,
+        }
+    }
 }
 
 impl From<HashMap<String, AgentBindingProfile>> for AgentSecretsProfile {
     fn from(bindings: HashMap<String, AgentBindingProfile>) -> Self {
         Self {
+            vault: None,
             project: None,
             environment: None,
             bindings,
@@ -541,7 +624,8 @@ pub struct AgentBindingProfile {
     /// Credential-specific HTTP action rules. A matching deny takes precedence.
     #[serde(default)]
     pub rules: Vec<AgentHttpRule>,
-    /// Source secret name to request. Defaults to this profile entry's name.
+    /// Source secret to request: `NAME`, or `vault/NAME` for a secret in another vault. Defaults
+    /// to this profile entry's name.
     pub from: Option<String>,
     /// Environment variable exposed to the child. Defaults to this profile entry's name.
     pub env: Option<String>,
@@ -553,6 +637,56 @@ pub struct AgentBindingProfile {
     /// Template for the header value. `{value}` is replaced only inside the proxy.
     /// Defaults to `Bearer {value}` for Authorization and `{value}` for other headers.
     pub value_template: Option<String>,
+}
+
+impl AgentProfile {
+    /// The secret a binding reads, with the profile's own vault left out, so `NAME` and
+    /// `own-vault/NAME` compare equal. They stay apart when the profile has a file, because only
+    /// `NAME` can come from it.
+    pub fn resolved_source<'a>(
+        &self,
+        name: &'a str,
+        binding: &'a AgentBindingProfile,
+    ) -> SecretSource<'a> {
+        let source = binding.source(name);
+        if self.file.is_none() && source.vault == self.secrets.project.as_deref() {
+            return SecretSource {
+                vault: None,
+                ..source
+            };
+        }
+        source
+    }
+}
+
+impl AgentBindingProfile {
+    /// The secret this binding reads: `NAME` from the profile's own vault, or `vault/NAME`.
+    pub fn source<'a>(&'a self, binding_name: &'a str) -> SecretSource<'a> {
+        SecretSource::parse(self.from.as_deref().unwrap_or(binding_name))
+    }
+}
+
+/// A `from` reference in `[secrets.*]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SecretSource<'a> {
+    /// Set when the secret is in another vault than the profile's own.
+    pub vault: Option<&'a str>,
+    pub name: &'a str,
+}
+
+impl<'a> SecretSource<'a> {
+    pub fn parse(reference: &'a str) -> Self {
+        match reference.split_once('/') {
+            Some((vault, name)) => Self {
+                vault: Some(vault),
+                name,
+            },
+            None => Self {
+                vault: None,
+                name: reference,
+            },
+        }
+    }
 }
 
 /// An HTTP action rule applied before a secret is injected.

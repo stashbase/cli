@@ -203,6 +203,7 @@ pub enum ScanInputValidationError {
     ConfigFileNotFound { path: String },
     ConfigFileRead { path: String, message: String },
     ConfigFileParse { path: String, message: String },
+    ConflictingMatchVaultAndProject,
     InvalidIgnoreSecretRegex { regex: String, message: String },
     InvalidIgnoreSecretHash { hash: String },
     RestrictedScanTooLarge { detail: String },
@@ -491,24 +492,24 @@ impl CmdArgInputValidationError {
     pub fn message_and_hint(&self) -> (&'static str, &'static str) {
         match self {
             CmdArgInputValidationError::MissingProject => (
-                "Project not specified.",
-                "Use '-p/--project' argument to specify the project.",
+                "Vault not specified.",
+                "Use '--vault' to specify the vault.",
             ),
             CmdArgInputValidationError::DuplicateProject => (
-                "Project specified multiple times.",
-                "Use '-p/--project' argument only once.",
+                "Vault specified multiple times.",
+                "Use '--vault' only once.",
             ),
             CmdArgInputValidationError::MissingEnvironment => (
-                "Environment not specified.",
-                "Use '-e/--environment' argument to specify the environment.",
+                "Vault not specified.",
+                "Use '--vault <VAULT>' instead of '-p/--project'.",
             ),
             CmdArgInputValidationError::DuplicateEnvironment => (
                 "Environment specified multiple times.",
                 "Use '-e/--environment' argument only once.",
             ),
             CmdArgInputValidationError::MissingProjectEnvironment => (
-                "Project and environment not specified.",
-                "Use '-p/--project' and '-e/--environment' arguments.",
+                "Vault not specified.",
+                "Use '--vault' to specify the vault.",
             ),
             // argument not flag
             CmdArgInputValidationError::MissingEnvironmentIdentifierArgument => (
@@ -516,8 +517,8 @@ impl CmdArgInputValidationError {
                 "Provide the environment identifier as a value <NAME_OR_ID> (e.g. 'prod/dev').",
             ),
             CmdArgInputValidationError::ConflictingScopeAndProjectEnvironment => (
-                "Cannot use --scope=environment with --project or --environment flags.",
-                "Remove the -p/--project and -e/--environment flags when using an environment-scoped API key."
+                "Cannot use --scope=vault with --vault.",
+                "The API key already belongs to one vault. Remove --vault.",
             ),
             CmdArgInputValidationError::DuplicateScope => (
                 "Scope specified multiple times.",
@@ -528,15 +529,15 @@ impl CmdArgInputValidationError {
                 "Remove the '--scope' argument for this command.",
             ),
             CmdArgInputValidationError::ConflictingScopeAndConfigFile => (
-                "Cannot use --scope=environment with --config flag.",
-                "Remove either the --scope=environment or --config flag.",
+                "Cannot use --scope=vault with --config flag.",
+                "Remove either the --scope=vault or --config flag.",
             ),
             CmdArgInputValidationError::ConfigFileRequired => (
-                "Config file is required when not using environment scope.",
-                "Use --config flag to specify a config file or use --scope=environment.",
+                "Config file is required when not using vault scope.",
+                "Use --config flag to specify a config file or use --scope=vault.",
             ),
             CmdArgInputValidationError::FileRequiredForEnvironmentScope => (
-                "Target file is required when using environment scope.",
+                "Target file is required when using vault scope.",
                 "Use --file flag to specify the output file path.",
             ),
         }
@@ -550,25 +551,25 @@ impl ProjectInputValidationError {
                 if *is_root {
                     ("Argument name is too short.", Some("Minimum is 2 characters."))
                 } else {
-                    ("Project argument is too short.", Some("Minimum is 2 characters."))
+                    ("Vault argument is too short.", Some("Minimum is 2 characters."))
                 }
             }
             ProjectInputValidationError::NameTooLong { is_root } => {
                 if *is_root {
                     ("Argument name is too long.", Some("Maximum is 40 characters."))
                 } else {
-                    ("Project argument is too long.", Some("Maximum is 40 characters."))
+                    ("Vault argument is too long.", Some("Maximum is 40 characters."))
                 }
             }
             ProjectInputValidationError::NameFormat { is_root } => {
                 if *is_root {
                     ("Argument name is invalid.", Some("Name can contain only alphanumeric characters, hyphens or underscores (no spaces)."))
                 } else {
-                    ("Argument project is invalid.", Some("Project name can contain only alphanumeric characters, hyphens or underscores."))
+                    ("Vault argument is invalid.", Some("Vault name can contain only alphanumeric characters, hyphens or underscores."))
                 }
             }
             ProjectInputValidationError::DescriptionTooLong => {
-                ("Project description is too long.", Some("The project description cannot be longer than 255 characters."))
+                ("Vault description is too long.", Some("The vault description cannot be longer than 255 characters."))
             }
             ProjectInputValidationError::NoUpdateFlags => (
                 "No update option specified.",
@@ -596,14 +597,14 @@ impl ProjectInputValidationError {
             ),
             ProjectInputValidationError::InvalidIdentifierFormat { is_root } => {
                 if *is_root {
-                    ("Argument name or id is invalid.", Some("The name or id must be alphanumeric, name may include underscores (_) and hyphens(-) and must be between 2 to 40 characters long. Id must start with the prefix 'proj_' followed by 22 alphanumeric characters."))
+                    ("Argument name or id is invalid.", Some("The name or id must be alphanumeric, name may include underscores (_) and hyphens(-) and must be between 2 to 40 characters long. Id must start with the prefix 'vault_' followed by 22 alphanumeric characters."))
                 } else {
-                    ("Argument project is invalid.", Some("The project name or id must be alphanumeric, name may include underscores (_) and hyphens(-) and must be between 2 to 40 characters long. Id must start with the prefix 'proj_' followed by 22 alphanumeric characters."))
+                    ("Vault argument is invalid.", Some("The vault name or id must be alphanumeric, name may include underscores (_) and hyphens(-) and must be between 2 to 40 characters long. Id must start with the prefix 'vault_' followed by 22 alphanumeric characters."))
                 }
             }
             ProjectInputValidationError::NameUsingIdFormat => (
                 "Name is using id format.",
-                Some("Ensure the name is in a valid format: alphanumeric, may include underscores (_) and hyphens (-), without the prefix 'proj_' followed by 22 alphanumeric characters, min 2 max 40 characters.")
+                Some("Ensure the name is in a valid format: alphanumeric, may include underscores (_) and hyphens (-), without the prefix 'vault_' followed by 22 alphanumeric characters, min 2 max 40 characters.")
             ),
             ProjectInputValidationError::NewNameTooLong => (
                 "Name option value is too long.",
@@ -860,7 +861,7 @@ impl EnvironmentsInputValidationError {
                 if *is_root {
                     ("Argument name is too long.", Some("Maximum is 40 characters."))
                 } else {
-                    ("Project argument is too long.", Some("Maximum is 40 characters."))
+                    ("Environment argument is too long.", Some("Maximum is 40 characters."))
                 }
             }
             EnvironmentsInputValidationError::NewNameTooLong => (
@@ -954,17 +955,17 @@ impl LoadEnvironmentInputValidationError {
                 secrets.clone()
             ),
             LoadEnvironmentInputValidationError::MissingProjectArg => (
-                "Missing project argument.",
-                Some("Use '-p' flag to specify the project."),
+                "Vault not specified.",
+                Some("Use '--vault' to specify the vault."),
                 vec![]
             ),
             LoadEnvironmentInputValidationError::MissingEnvArg => (
-                "Missing environment argument.",
-                Some("Use '-e' flag to specify the environment."),
+                "Vault not specified.",
+                Some("Use '--vault <VAULT>' instead of '-p/--project'."),
                 vec![]
             ),
             LoadEnvironmentInputValidationError::FileArgWithInline => (
-                "Cannot use '--file' flag and '-p' or '-e' flag at the same time.",
+                "Cannot use '--file' and '--vault' at the same time.",
                 None,
                 vec![]
             ),
@@ -1118,8 +1119,8 @@ impl ScanInputValidationError {
     pub fn message_and_hint(&self) -> (&'static str, Option<&'static str>) {
         match self {
             ScanInputValidationError::MissingMatchProjectIdentifier => (
-                "Match project not specified.",
-                Some("Use '--match-project' option to specify the project or add 'match.project.identifier' property to the scan config file."),
+                "Vault to match not specified.",
+                Some("Use '--match-vault' to specify the vault or add 'match.vault' to the scan config file."),
             ),
             ScanInputValidationError::FailedToSaveScanResults { output_dir, message: _ } => {
                 (
@@ -1190,6 +1191,10 @@ impl ScanInputValidationError {
             ScanInputValidationError::ConfigFileRead { path: _ , message: _ } => (
                 "Failed to read scan configuration file.",
                 Some("Check file permissions and ensure the file is accessible."),
+            ),
+            ScanInputValidationError::ConflictingMatchVaultAndProject => (
+                "Scan config sets both 'match.vault' and 'match.project'.",
+                Some("Keep only 'match.vault'."),
             ),
             ScanInputValidationError::ConfigFileParse { path: _ , message: _ } => (
                 "Failed to parse scan configuration file.",

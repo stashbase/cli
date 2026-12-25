@@ -2,26 +2,29 @@ use core::fmt;
 
 use clap::{Args, Subcommand, ValueEnum};
 
-use crate::models::{scope::Scope, validation::InputValidationError};
+use crate::models::{scope::Scope, validation::InputValidationError, vaults::VAULT_ENVIRONMENT};
 
 use super::{
     config::OutputFormat,
     shared::{
-        try_get_project_environment, try_get_scope, Order, SharedProjectEnvArgs, SharedScopeArgs,
+        ensure_no_vault_with_vault_scope, try_get_project_environment, try_get_scope, Order,
+        SharedProjectEnvArgs, SharedScopeArgs,
     },
 };
 
 #[derive(Debug, Args)]
-#[command(
-    override_usage = "webhooks <COMMAND> (-p <PROJECT> -e <ENVIRONMENT> | --scope=environment) [OPTIONS]"
-)]
+#[command(override_usage = "webhooks <COMMAND> --vault <VAULT> [OPTIONS]")]
 pub struct WebhookCommand {
+    /// Vault name or id
+    #[arg(short = 'v', long = "vault", conflicts_with_all = ["project", "environment"])]
+    pub vault: Option<String>,
+
     /// Project name
-    #[arg(short = 'p', long = "project", required = false)]
+    #[arg(short = 'p', long = "project", required = false, hide = true)]
     pub project: Option<String>,
 
     /// Environment name
-    #[arg(short = 'e', long = "environment", required = false)]
+    #[arg(short = 'e', long = "environment", required = false, hide = true)]
     pub environment: Option<String>,
 
     /// API scope [default: workspace]
@@ -33,9 +36,21 @@ pub struct WebhookCommand {
 }
 
 impl WebhookCommand {
+    /// The project to send: `--vault` is a project whose one environment stays hidden.
+    pub fn project(&self) -> Option<&str> {
+        self.vault.as_deref().or(self.project.as_deref())
+    }
+
+    pub fn environment(&self) -> Option<&str> {
+        match self.vault {
+            Some(_) => Some(VAULT_ENVIRONMENT),
+            None => self.environment.as_deref(),
+        }
+    }
+
     pub fn try_get_project_environment(&self) -> Result<(String, String), InputValidationError> {
-        let root_project: Option<_> = self.project.as_deref();
-        let root_environment: Option<_> = self.environment.as_deref();
+        let root_project = self.project();
+        let root_environment = self.environment();
 
         let (project, environment) = self.subcommand.get_project_environment();
 
@@ -46,7 +61,14 @@ impl WebhookCommand {
         let root_scope = self.scope.as_ref();
         let subcommand_scope = self.subcommand.get_scope();
 
-        try_get_scope(root_scope, subcommand_scope)
+        let scope = try_get_scope(root_scope, subcommand_scope)?;
+        ensure_no_vault_with_vault_scope(
+            scope.as_ref(),
+            (self.project(), self.environment()),
+            self.subcommand.get_project_environment(),
+        )?;
+
+        Ok(scope)
     }
 }
 
@@ -87,7 +109,7 @@ pub enum WebhookSubcommand {
     /// Manage webhook logs
     Logs(WebhookLogsCommand),
 
-    /// Open environment webhook in browser
+    /// Open webhook in browser
     Open(OpenWebhooks),
 }
 
@@ -134,51 +156,22 @@ impl WebhookSubcommand {
 
     fn get_project_environment(&self) -> (Option<&str>, Option<&str>) {
         match self {
-            WebhookSubcommand::List(l) => (
-                l.shared_args.project.as_deref(),
-                l.shared_args.environment.as_deref(),
-            ),
-            WebhookSubcommand::Get(g) => (
-                g.shared_args.project.as_deref(),
-                g.shared_args.environment.as_deref(),
-            ),
-            WebhookSubcommand::Create(c) => (
-                c.shared_args.project.as_deref(),
-                c.shared_args.environment.as_deref(),
-            ),
-            WebhookSubcommand::Update(u) => (
-                u.shared_args.project.as_deref(),
-                u.shared_args.environment.as_deref(),
-            ),
-            WebhookSubcommand::Enable(e) => (
-                e.shared_args.project.as_deref(),
-                e.shared_args.environment.as_deref(),
-            ),
-            WebhookSubcommand::Disable(d) => (
-                d.shared_args.project.as_deref(),
-                d.shared_args.environment.as_deref(),
-            ),
-            WebhookSubcommand::Test(t) => (
-                t.shared_args.project.as_deref(),
-                t.shared_args.environment.as_deref(),
-            ),
-            WebhookSubcommand::RotateSecret(r) => (
-                r.shared_args.project.as_deref(),
-                r.shared_args.environment.as_deref(),
-            ),
-            WebhookSubcommand::Delete(d) => (
-                d.shared_args.project.as_deref(),
-                d.shared_args.environment.as_deref(),
-            ),
+            WebhookSubcommand::List(l) => (l.shared_args.project(), l.shared_args.environment()),
+            WebhookSubcommand::Get(g) => (g.shared_args.project(), g.shared_args.environment()),
+            WebhookSubcommand::Create(c) => (c.shared_args.project(), c.shared_args.environment()),
+            WebhookSubcommand::Update(u) => (u.shared_args.project(), u.shared_args.environment()),
+            WebhookSubcommand::Enable(e) => (e.shared_args.project(), e.shared_args.environment()),
+            WebhookSubcommand::Disable(d) => (d.shared_args.project(), d.shared_args.environment()),
+            WebhookSubcommand::Test(t) => (t.shared_args.project(), t.shared_args.environment()),
+            WebhookSubcommand::RotateSecret(r) => {
+                (r.shared_args.project(), r.shared_args.environment())
+            }
+            WebhookSubcommand::Delete(d) => (d.shared_args.project(), d.shared_args.environment()),
             WebhookSubcommand::Logs(l) => l.get_project_environment(),
-            WebhookSubcommand::Open(o) => (
-                o.shared_args.project.as_deref(),
-                o.shared_args.environment.as_deref(),
-            ),
-            WebhookSubcommand::GetSecret(s) => (
-                s.shared_args.project.as_deref(),
-                s.shared_args.environment.as_deref(),
-            ),
+            WebhookSubcommand::Open(o) => (o.shared_args.project(), o.shared_args.environment()),
+            WebhookSubcommand::GetSecret(s) => {
+                (s.shared_args.project(), s.shared_args.environment())
+            }
         }
     }
 
@@ -374,14 +367,12 @@ impl WebhookLogsCommand {
 
     fn get_project_environment(&self) -> (Option<&str>, Option<&str>) {
         match &self.subcommand {
-            WebhookLogsSubcommand::List(cmd) => (
-                cmd.shared_args.project.as_deref(),
-                cmd.shared_args.environment.as_deref(),
-            ),
-            WebhookLogsSubcommand::Get(cmd) => (
-                cmd.shared_args.project.as_deref(),
-                cmd.shared_args.environment.as_deref(),
-            ),
+            WebhookLogsSubcommand::List(cmd) => {
+                (cmd.shared_args.project(), cmd.shared_args.environment())
+            }
+            WebhookLogsSubcommand::Get(cmd) => {
+                (cmd.shared_args.project(), cmd.shared_args.environment())
+            }
         }
     }
 

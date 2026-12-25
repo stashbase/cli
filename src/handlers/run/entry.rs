@@ -11,6 +11,7 @@ use crate::{
     exit::ReportedFailure,
     handlers::run::subprocess,
     models::{
+        agent::SecretSource,
         api_client::{GetRequestApiResponse, OutputError},
         config_env::{ConfigActionCommand, EnvConfigItem},
         scope::Scope,
@@ -19,6 +20,7 @@ use crate::{
             InputValidationError, LoadEnvironmentInputValidationError, RunInputValidationError,
             SecretsInputValidationError,
         },
+        vaults::VAULT_ENVIRONMENT,
     },
     telemetry::event::{classify_output_error, ErrorKind},
     utils::{
@@ -778,7 +780,8 @@ pub struct HandleRunArgs {
     pub trust_proxy_ca: bool,
     pub sandbox: bool,
     pub audit_log: Option<super::proxy::ProxyAuditLog>,
-    /// Maps fetched source secret names to the names exposed to the child.
+    /// Maps fetched source secrets (`NAME`, or `vault/NAME` for another vault) to the names
+    /// exposed to the child.
     pub secret_bindings: HashMap<String, String>,
     /// Allows a profile file to override values fetched from project/environment.
     pub allow_file_override: bool,
@@ -838,7 +841,7 @@ pub async fn handle_load_env_run(args: HandleRunArgs) -> anyhow::Result<()> {
     }
 
     // Handle environment scope - workspace scope behaves like no scope
-    let is_environment_scope = scope.as_ref() == Some(&Scope::Environment);
+    let is_environment_scope = scope.as_ref() == Some(&Scope::Vault);
 
     if file.is_some() && (project.is_some() || environment.is_some()) && !allow_file_override {
         let error = InputValidationError::LoadEnvironment(
@@ -872,7 +875,13 @@ pub async fn handle_load_env_run(args: HandleRunArgs) -> anyhow::Result<()> {
         && file.is_none()
         && project.is_none()
         && environment.is_none();
-    if egress_only {
+    // Every binding reads from another vault, so there is nothing to fetch from the profile's own.
+    // Going on with an empty name list would fetch all of it.
+    let only_other_vaults = !secret_bindings.is_empty()
+        && secret_bindings
+            .keys()
+            .all(|source| SecretSource::parse(source).vault.is_some());
+    if egress_only || only_other_vaults {
         let mut spinner = None;
         return handle_run(
             &mut spinner,
@@ -889,8 +898,8 @@ pub async fn handle_load_env_run(args: HandleRunArgs) -> anyhow::Result<()> {
             false,
             silent,
             json_format,
-            // No secrets to fetch, but the hook broker still calls Stashbase
-            // on the host with the parent's key.
+            // Fetches secrets from other vaults, and the hook broker calls
+            // Stashbase on the host with the parent's key.
             hooks,
             Some(api_key.clone()),
             local_session,
@@ -1697,6 +1706,9 @@ async fn handle_run(
     hook_api_key: Option<String>,
     local_session: Option<crate::handlers::agent::sessions::LocalAgentSessionGuard>,
 ) -> anyhow::Result<()> {
+    secrets.extend(
+        fetch_from_other_vaults(secret_bindings, hook_api_key.as_deref(), json_format).await?,
+    );
     apply_secret_bindings(&mut secrets, secret_bindings);
     let secrets_hash_map = if secret_bindings.is_empty() {
         env::expand_and_inject_env(&mut secrets)
@@ -2045,7 +2057,7 @@ async fn handle_run(
                 workdir: &scan_workdir,
                 sandbox,
                 allow_network_listeners,
-                env_removals: &secret_bindings.keys().cloned().collect::<Vec<_>>(),
+                env_removals: &source_env_names(secret_bindings),
                 restrict_stashbase_credentials,
                 denied_read_paths: &denied_read_paths,
                 denied_write_paths: &denied_write_paths,
@@ -2076,7 +2088,7 @@ async fn handle_run(
             &cmd,
             args,
             child_env,
-            secret_bindings.keys().cloned().collect(),
+            source_env_names(secret_bindings),
             sandbox,
             allow_network_listeners,
             true,
@@ -2364,6 +2376,74 @@ fn stdio_mcp_log_dir(audit_log: &super::proxy::ProxyAuditLog) -> Option<std::pat
     )
 }
 
+/// The variables a run removes from the child because they may hold a binding's real value.
+fn source_env_names(bindings: &HashMap<String, String>) -> Vec<String> {
+    bindings
+        .keys()
+        .map(|source| SecretSource::parse(source).name.to_owned())
+        .collect()
+}
+
+/// Fetches the bindings that read `vault/NAME`. The results keep that reference as their name, so
+/// the same secret name in two vaults stays apart until `apply_secret_bindings` renames them.
+async fn fetch_from_other_vaults(
+    bindings: &HashMap<String, String>,
+    api_key: Option<&str>,
+    json_format: bool,
+) -> anyhow::Result<Vec<SecretWithoutComment>> {
+    let mut names_by_vault = std::collections::BTreeMap::<&str, Vec<String>>::new();
+    for reference in bindings.keys() {
+        let source = SecretSource::parse(reference);
+        if let Some(vault) = source.vault {
+            let names = names_by_vault.entry(vault).or_default();
+            names.push(source.name.to_owned());
+        }
+    }
+    if names_by_vault.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(api_key) = api_key.filter(|key| !key.is_empty()) else {
+        bail!(InputValidationError::MissingApiKey.format_error_output(json_format)?);
+    };
+
+    let mut fetched = Vec::new();
+    for (vault, names) in names_by_vault {
+        let response = secrets::pull(
+            api_key.to_owned(),
+            Some(vault.to_owned()),
+            Some(VAULT_ENVIRONMENT.to_owned()),
+            names.clone(),
+            Vec::new(),
+            false,
+            false,
+        )
+        .await;
+        let data = match response {
+            Ok(GetRequestApiResponse::Ok(data)) => data,
+            Ok(GetRequestApiResponse::Err(error)) | Err(error) => bail!(
+                "Could not read vault '{vault}'.\n{}",
+                error.format_error_output(json_format)?
+            ),
+        };
+        let mut secrets = serde_json::from_str::<Vec<SecretWithoutComment>>(&data.text)
+            .context("Could not read the secrets response.")?;
+        secrets.retain(|secret| names.contains(&secret.name));
+        let missing = names
+            .iter()
+            .filter(|name| !secrets.iter().any(|secret| &secret.name == *name))
+            .map(|name| format!("{vault}/{name}"))
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            bail!("Secrets not found: {}", missing.join(", "));
+        }
+        fetched.extend(secrets.into_iter().map(|secret| SecretWithoutComment {
+            name: format!("{vault}/{}", secret.name),
+            value: format_env_variable_value(secret.value),
+        }));
+    }
+    Ok(fetched)
+}
+
 fn apply_secret_bindings(
     secrets: &mut Vec<SecretWithoutComment>,
     bindings: &HashMap<String, String>,
@@ -2388,7 +2468,7 @@ fn loading_message(agent_run: bool) -> &'static str {
     if agent_run {
         "Loading bindings..."
     } else {
-        "Loading environment..."
+        "Loading secrets..."
     }
 }
 
@@ -2399,8 +2479,8 @@ fn loaded_message(secret_count: usize, agent_run: bool) -> String {
         (true, 0) => ("Egress-only profile", "secrets"),
         (true, 1) => ("Bindings loaded", "binding"),
         (true, _) => ("Bindings loaded", "bindings"),
-        (false, 1) => ("Environment loaded", "secret"),
-        (false, _) => ("Environment loaded", "secrets"),
+        (false, 1) => ("Secrets loaded", "secret"),
+        (false, _) => ("Secrets loaded", "secrets"),
     };
     format!("{label} ({secret_count} {noun})")
 }
@@ -2959,7 +3039,7 @@ mod tests {
     #[test]
     fn an_agent_run_loads_bindings_rather_than_an_environment() {
         assert_eq!(loading_message(true), "Loading bindings...");
-        assert_eq!(loading_message(false), "Loading environment...");
+        assert_eq!(loading_message(false), "Loading secrets...");
     }
 
     #[test]
@@ -2967,9 +3047,9 @@ mod tests {
         assert_eq!(loaded_message(0, true), "Egress-only profile (0 secrets)");
         assert_eq!(loaded_message(1, true), "Bindings loaded (1 binding)");
         assert_eq!(loaded_message(3, true), "Bindings loaded (3 bindings)");
-        assert_eq!(loaded_message(1, false), "Environment loaded (1 secret)");
-        assert_eq!(loaded_message(0, false), "Environment loaded (0 secrets)");
-        assert_eq!(loaded_message(10, false), "Environment loaded (10 secrets)");
+        assert_eq!(loaded_message(1, false), "Secrets loaded (1 secret)");
+        assert_eq!(loaded_message(0, false), "Secrets loaded (0 secrets)");
+        assert_eq!(loaded_message(10, false), "Secrets loaded (10 secrets)");
     }
 
     #[test]

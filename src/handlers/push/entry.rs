@@ -77,7 +77,7 @@ pub async fn handle_push(args: HandlePushArgs) -> Result<()> {
     }
 
     // Handle environment scope - workspace scope behaves like no scope
-    let is_environment_scope = scope.as_ref() == Some(&Scope::Environment);
+    let is_environment_scope = scope.as_ref() == Some(&Scope::Vault);
 
     let config_action_command = ConfigActionCommand::Push;
 

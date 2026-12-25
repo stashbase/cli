@@ -77,6 +77,9 @@ pub struct RemoteBinding {
     /// Canonical name in the selected source. This is metadata only; the CLI
     /// never receives the resolved value.
     pub source_name: String,
+    /// Full path of the secret, set only when the session reads more than one vault.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
     pub hosts: Vec<String>,
     pub rules: Vec<AgentHttpRule>,
     pub header: String,
@@ -776,6 +779,7 @@ mod tests {
             name: "GH_TOKEN".to_owned(),
             source: RemoteBindingSource::Secret,
             source_name: "GH_TOKEN".to_owned(),
+            source_path: None,
             hosts: vec!["api.github.com".to_owned(), "github.com".to_owned()],
             rules: Vec::new(),
             header: "authorization".to_owned(),
@@ -878,6 +882,7 @@ mod tests {
             name: "GH_TOKEN".to_owned(),
             source: RemoteBindingSource::Secret,
             source_name: "GH_TOKEN".to_owned(),
+            source_path: None,
             hosts: Vec::new(),
             rules: vec![rule],
             header: "Authorization".to_owned(),
@@ -906,6 +911,7 @@ mod tests {
             name: "LINEAR_API_KEY".to_owned(),
             source: RemoteBindingSource::PersonalCredential,
             source_name: "LINEAR_API_KEY".to_owned(),
+            source_path: None,
             hosts: vec!["mcp.linear.app".to_owned()],
             rules: Vec::new(),
             header: "Authorization".to_owned(),
@@ -933,6 +939,7 @@ mod tests {
                 name: "GITHUB_TOKEN".to_owned(),
                 source: RemoteBindingSource::Secret,
                 source_name: "GITHUB_TOKEN".to_owned(),
+                source_path: None,
                 hosts: vec!["api.github.com".to_owned()],
                 rules: Vec::new(),
                 header: "Authorization".to_owned(),
@@ -943,6 +950,7 @@ mod tests {
                 name: "LINEAR_API_KEY".to_owned(),
                 source: RemoteBindingSource::PersonalCredential,
                 source_name: "LINEAR_API_KEY".to_owned(),
+                source_path: None,
                 hosts: vec!["mcp.linear.app".to_owned()],
                 rules: Vec::new(),
                 header: "Authorization".to_owned(),

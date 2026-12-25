@@ -187,7 +187,7 @@ methods = ["GET"]
 paths = ["/repos/my-org/*"]
 ```
 
-The agent gets a placeholder. The [Agent Proxy](docs/agent-proxy.md) swaps in the real token only for requests that match the rules, so this one can read from `my-org` and nothing else. With an account, the values can come from [a shared project](#secrets-and-teams) instead of a file.
+The agent gets a placeholder. The [Agent Proxy](docs/agent-proxy.md) swaps in the real token only for requests that match the rules, so this one can read from `my-org` and nothing else. With an account, the values can come from [a shared vault](#secrets-and-teams) instead of a file.
 
 ### MCP tools
 
@@ -233,23 +233,23 @@ Logs stay on your machine and record the host, method, credential name and decis
 
 ## Secrets and Teams
 
-Optional, with a [Stashbase account](https://stashbase.dev). Keep your team's secrets in projects and environments instead of passing `.env` files around, and let people and agents use the same ones.
+Optional, with a [Stashbase account](https://stashbase.dev). Keep your team's secrets in vaults instead of passing `.env` files around, and let people and agents use the same ones.
 
 ```bash
-stashbase setup                                          # connect your account
-stashbase secrets upload .env -p my-app -e development   # upload what you have
-stashbase run -p my-app -e development -- npm run dev    # run your app with them
+stashbase setup                                               # connect your account
+stashbase vaults create my-app-development                    # one vault per app and stage
+stashbase secrets upload .env --vault my-app-development      # upload what you have
+stashbase run --vault my-app-development -- npm run dev       # run your app with them
 ```
 
-To let an agent use them, point the profile at the environment instead of a file. The agent still sees only placeholders:
+To let an agent use them, point the profile at the vault instead of a file. The agent still sees only placeholders:
 
 ```toml
 [secrets]
-project = "my-app"
-environment = "development"
+vault = "my-app-development"
 ```
 
-- **Access per project:** give people and teams a viewer, editor or admin role.
+- **Access per vault:** give people and teams a viewer, editor or admin role.
 - **History:** see who changed or used each secret, and roll back a change.
 - **Personal credentials:** each person's own keys, which teammates can't see, for [remote sessions](docs/remote-sessions.md).
 - **Secret scanning:** catch hardcoded secrets before they are committed, with `stashbase scan staged` or a git hook.

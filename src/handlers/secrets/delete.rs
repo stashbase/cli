@@ -69,7 +69,7 @@ pub async fn handle_delete_secrets(args: HandleDeleteSecretsArgs) -> anyhow::Res
     if delete_all && !force {
         eprintln!(
             "{}",
-            "All secrets in selected environment will be deleted.".red_if_tty_stderr()
+            "All secrets in the selected vault will be deleted.".red_if_tty_stderr()
         );
 
         let i = interaction::confirm_opt("Are you sure you want to continue?");

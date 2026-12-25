@@ -10,12 +10,16 @@ use crate::{
     models::{
         secrets::PrintSecrets,
         validation::{InputValidationError, YamlEnvConfigError},
+        vaults::VAULT_ENVIRONMENT,
     },
     utils::interaction::select,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "EnvConfigEntry")]
 pub struct EnvConfigItem {
+    /// Set when the entry names a vault; `project` and `environment` are filled in from it.
+    pub vault: Option<String>,
     pub project: String,
     pub environment: String,
     pub description: Option<String>,
@@ -29,6 +33,53 @@ pub struct EnvConfigItem {
 
     // only for push
     pub push: Option<PushActionConfig>,
+}
+
+/// An entry as written in `stashbase.yaml`.
+#[derive(Deserialize)]
+struct EnvConfigEntry {
+    vault: Option<String>,
+    project: Option<String>,
+    environment: Option<String>,
+    description: Option<String>,
+
+    file: Option<String>,
+    format: Option<PullFormat>,
+    secrets: Option<PullSecretsConfig>,
+
+    run: Option<RunActionConfig>,
+    pull: Option<PullActionConfig>,
+
+    // only for push
+    push: Option<PushActionConfig>,
+}
+
+impl TryFrom<EnvConfigEntry> for EnvConfigItem {
+    type Error = &'static str;
+
+    fn try_from(entry: EnvConfigEntry) -> Result<Self, Self::Error> {
+        let (project, environment) = match (&entry.vault, entry.project, entry.environment) {
+            (Some(vault), None, None) => (vault.clone(), VAULT_ENVIRONMENT.to_owned()),
+            (Some(_), _, _) => {
+                return Err("an entry can't set 'vault' together with 'project' or 'environment'")
+            }
+            (None, Some(project), Some(environment)) => (project, environment),
+            (None, Some(_), None) => return Err("use `vault` instead of `project`"),
+            (None, None, _) => return Err("missing field `vault`"),
+        };
+        Ok(Self {
+            vault: entry.vault,
+            project,
+            environment,
+            description: entry.description,
+            file: entry.file,
+            format: entry.format,
+            secrets: entry.secrets,
+            run: entry.run,
+            pull: entry.pull,
+            push: entry.push,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +97,14 @@ pub enum ConfigActionCommand {
 }
 
 impl EnvConfigItem {
+    /// How the entry's source is shown to the user.
+    fn source(&self) -> String {
+        match &self.vault {
+            Some(vault) => vault.clone(),
+            None => format!("{} / {}", self.project, self.environment),
+        }
+    }
+
     pub fn select_from_file(
         relative_path: Option<String>,
         config_action_command: &ConfigActionCommand,
@@ -96,22 +155,16 @@ impl EnvConfigItem {
         let str = match &self.description {
             Some(description) => {
                 if args_string.len() > 0 {
-                    format!(
-                        "{} / {} | {}\n    {}",
-                        self.project, self.environment, args_string, description
-                    )
+                    format!("{} | {}\n    {}", self.source(), args_string, description)
                 } else {
-                    format!(
-                        "{} / {}\n    {}",
-                        self.project, self.environment, description
-                    )
+                    format!("{}\n    {}", self.source(), description)
                 }
             }
             None => {
                 if args_string.len() > 0 {
-                    format!("{} / {} | {}", self.project, self.environment, args_string)
+                    format!("{} | {}", self.source(), args_string)
                 } else {
-                    format!("{} / {}", self.project, self.environment)
+                    self.source()
                 }
             }
         };
@@ -368,22 +421,16 @@ impl fmt::Display for EnvConfigItem {
         let str = match &self.description {
             Some(description) => {
                 if let Some(args) = args_str {
-                    format!(
-                        "{} / {} | {}\n    {}",
-                        self.project, self.environment, args, description
-                    )
+                    format!("{} | {}\n    {}", self.source(), args, description)
                 } else {
-                    format!(
-                        "{} / {}\n    {}",
-                        self.project, self.environment, description
-                    )
+                    format!("{}\n    {}", self.source(), description)
                 }
             }
             None => {
                 if let Some(args) = args_str {
-                    format!("{} / {} | {}", self.project, self.environment, args)
+                    format!("{} | {}", self.source(), args)
                 } else {
-                    format!("{} / {}", self.project, self.environment)
+                    self.source()
                 }
             }
         };

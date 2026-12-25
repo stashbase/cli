@@ -13,6 +13,7 @@ use super::{
     secrets::SecretArgs,
     setup::SetupCommand,
     ssh::SshCommand,
+    vaults::VaultCommands,
     webhooks::WebhookCommand,
 };
 
@@ -61,57 +62,62 @@ pub enum EntityType {
     /// Run an agent with proxied, profile-scoped credentials
     Agent(AgentCommand),
 
-    /// Load environment and run command
-    Run(RunCommand),
-
-    #[clap(name = "projects", aliases = &["proj"])]
-    /// Manage projects
-    Project(ProjectCommands),
-
-    /// Manage environments
-    #[clap(name = "environments", aliases = &["env"])]
-    Environment(EnvironmentCommands),
-
-    /// Manage secrets
-    #[clap(name = "secrets", aliases = &["sec"])]
-    Secret(SecretArgs),
+    /// Create and connect to cloud sandboxes for agents
+    #[clap(name = "sandboxes", aliases = &["sandbox", "sbx"])]
+    Sandboxes(crate::cmd::sandboxes::SandboxCommand),
 
     /// Scan for hardcoded secrets
     #[clap(name = "scan")]
     Scan(ScanCommands),
 
-    /// Manage webhooks
-    #[clap(name = "webhooks", aliases = &["web"])]
-    Webhooks(WebhookCommand),
+    /// Manage secrets
+    #[clap(name = "secrets", aliases = &["sec"])]
+    Secret(SecretArgs),
 
-    /// Generate random string, UUID, hash, passphrase, or SSH key pair
-    #[clap(name = "generate", aliases = &["gen"])]
-    Generate(GenerateCommand),
+    /// Manage vaults
+    #[clap(name = "vaults", aliases = &["vault"])]
+    Vault(VaultCommands),
+
+    /// Run a command with secrets from a vault
+    Run(RunCommand),
+
+    /// Interactively configure Stashbase CLI
+    Setup(SetupCommand),
+
+    /// Your CLI configuration
+    Config(ConfigCommand),
 
     /// Diagnose CLI configuration and environment
     #[clap(name = "doctor", aliases = &["diag", "doc", "diagnose"])]
     Doctor(DoctorCommand),
 
-    /// Your CLI configuration
-    Config(ConfigCommand),
-
-    /// Interactively configure Stashbase CLI
-    Setup(SetupCommand),
-
-    /// Machines you reach over SSH
-    Ssh(SshCommand),
-
-    /// Create and connect to cloud sandboxes for agents
-    #[clap(name = "sandboxes", aliases = &["sandbox", "sbx"])]
-    Sandboxes(crate::cmd::sandboxes::SandboxCommand),
+    /// Show details of currently authenticated entity
+    #[clap(name = "whoami", aliases = &["me"])]
+    Whoami(WhoamiCommand),
 
     /// Open web dashboard
     #[clap(name = "open", aliases = &["dashboard"])]
     Open,
 
-    /// Show details of currently authenticated entity
-    #[clap(name = "whoami", aliases = &["me"])]
-    Whoami(WhoamiCommand),
+    /// Machines you reach over SSH
+    Ssh(SshCommand),
+
+    // These keep working but are left out of the main help.
+    #[clap(name = "projects", aliases = &["proj"], hide = true)]
+    /// Manage projects
+    Project(ProjectCommands),
+
+    /// Manage environments
+    #[clap(name = "environments", aliases = &["env"], hide = true)]
+    Environment(EnvironmentCommands),
+
+    /// Manage webhooks
+    #[clap(name = "webhooks", aliases = &["web"], hide = true)]
+    Webhooks(WebhookCommand),
+
+    /// Generate random string, UUID, hash, passphrase, or SSH key pair
+    #[clap(name = "generate", aliases = &["gen"], hide = true)]
+    Generate(GenerateCommand),
 }
 
 impl EntityType {

@@ -57,7 +57,7 @@ impl PushCommand {
         if let Some(scope) = &self.scope {
             // Only restrict config file when using environment scope.
             // Workspace scope and no scope both allow defaulting to ./stashbase.yaml.
-            if *scope == Scope::Environment {
+            if *scope == Scope::Vault {
                 // Environment-scoped auth does not use stashbase.yaml.
                 if self.config_file.is_some() {
                     return Err(InputValidationError::CmdArgs(

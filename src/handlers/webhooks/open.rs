@@ -2,7 +2,7 @@ use anyhow::{bail, Result};
 use serde::Deserialize;
 
 use crate::{
-    api::{environments, webhooks},
+    api::{vaults, webhooks},
     models::api_client::{GetRequestApiResponse, OutputError},
     utils::spinner::request_spinner,
 };
@@ -29,7 +29,7 @@ pub async fn handle_open_environment_webhook(
 
     let request_res = match &webhook_id {
         Some(id) => webhooks::get_dashboard_url(api_key, project, environment, id).await,
-        None => environments::get_url(api_key, project, environment).await,
+        None => vaults::get_dashboard_url(api_key, project).await,
     };
 
     if let Err(err) = request_res {

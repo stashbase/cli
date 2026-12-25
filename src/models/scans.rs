@@ -32,8 +32,21 @@ pub struct IgnoredSecretsConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MatchConfig {
+    /// Vault name or id
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
+    // from before vaults, kept for old config files
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<ProjectContextConfig>,
     pub files: Option<Vec<String>>,
+}
+
+impl MatchConfig {
+    pub fn vault_identifier(&self) -> Option<String> {
+        self.vault
+            .clone()
+            .or_else(|| self.project.as_ref().and_then(|p| p.identifier.clone()))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,10 +105,18 @@ impl ScanConfig {
             }
         })?;
 
-        serde_yaml::from_reader(file).map_err(|e| ScanInputValidationError::ConfigFileParse {
-            path: config_path.to_string(),
-            message: e.to_string(),
-        })
+        let config: Self = serde_yaml::from_reader(file).map_err(|e| {
+            ScanInputValidationError::ConfigFileParse {
+                path: config_path.to_string(),
+                message: e.to_string(),
+            }
+        })?;
+
+        if matches!(&config.match_config, Some(c) if c.vault.is_some() && c.project.is_some()) {
+            return Err(ScanInputValidationError::ConflictingMatchVaultAndProject);
+        }
+
+        Ok(config)
     }
 }
 
@@ -171,13 +192,7 @@ impl From<IgnoredSecretsConfig> for IgnoredSecretsPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MatchConfigPayload {
-    pub project: Option<ProjectContextConfigPayload>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProjectContextConfigPayload {
-    pub identifier: String, // id or name of the project
-    pub environments: Option<Vec<String>>,
+    pub vault: String, // id or name
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,27 +262,19 @@ pub struct ScanFinding {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct MatchedSecrets {
-    pub project: Option<Vec<MatchedProjectSecret>>,
+    pub vault: Option<Vec<MatchedVaultSecret>>,
     pub files: Option<Vec<MatchedFileSecret>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct MatchedProjectSecret {
+pub struct MatchedVaultSecret {
     pub secret_name: String,
-    pub environments: Vec<Environment>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct MatchedFileSecret {
     pub secret_name: String,
     pub file_paths: Vec<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct Environment {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    pub name: String,
 }
 
 impl Display for ScanFinding {
@@ -287,25 +294,18 @@ impl Display for ScanFinding {
         if let Some(matched_secrets) = &self.matched_secrets {
             result.push_str(&format!("\n{}", "Matched Secrets:"));
 
-            if let Some(matched_project_secrets) = &matched_secrets.project {
-                result.push_str(&format!("\n  {}", "Project:"));
+            if let Some(matched_vault_secrets) = &matched_secrets.vault {
+                result.push_str(&format!("\n  {}", "Vault:"));
 
-                for (index, env) in matched_project_secrets.iter().enumerate() {
+                for (index, secret) in matched_vault_secrets.iter().enumerate() {
                     if index > 0 {
                         result.push_str(&format!("\n"));
                     }
 
-                    result.push_str(&format!("\n    - {} {}", "Secret Name:", env.secret_name));
-
-                    result.push_str(&format!("\n    {}", "Environments:"));
-
-                    for environment in &env.environments {
-                        result.push_str(&format!("\n        - {}", environment.name));
-
-                        if let Some(id) = &environment.id {
-                            result.push_str(&format!(" (ID: {})", id));
-                        }
-                    }
+                    result.push_str(&format!(
+                        "\n    - {} {}",
+                        "Secret Name:", secret.secret_name
+                    ));
                 }
             }
 
@@ -399,10 +399,10 @@ impl ScanFinding {
         if let Some(matched_secrets) = &self.matched_secrets {
             result.push_str(&format!("\n{}", "Matched Secrets:".blue_bold_if_tty()));
 
-            if let Some(matched_project_secrets) = &matched_secrets.project {
-                result.push_str(&format!("\n  {}", "Project:".blue_bold_if_tty()));
+            if let Some(matched_vault_secrets) = &matched_secrets.vault {
+                result.push_str(&format!("\n  {}", "Vault:".blue_bold_if_tty()));
 
-                for (index, env) in matched_project_secrets.iter().enumerate() {
+                for (index, secret) in matched_vault_secrets.iter().enumerate() {
                     if index > 0 {
                         result.push_str(&format!("\n"));
                     }
@@ -410,17 +410,8 @@ impl ScanFinding {
                     result.push_str(&format!(
                         "\n    - {} {}",
                         "Secret Name:".blue_bold_if_tty(),
-                        env.secret_name
+                        secret.secret_name
                     ));
-
-                    result.push_str(&format!("\n      {}", "Environments:".blue_bold_if_tty()));
-                    for environment in &env.environments {
-                        result.push_str(&format!("\n        - {}", environment.name));
-
-                        if let Some(id) = &environment.id {
-                            result.push_str(&format!(" (ID: {})", id));
-                        }
-                    }
                 }
             }
 

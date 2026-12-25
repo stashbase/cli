@@ -1,5 +1,5 @@
 # Plaintext, non-sensitive config for the agent via [config_env].
-# Egress-only (no secrets), so it runs without a Stashbase project:
+# Egress-only (no secrets), so it runs without a Stashbase vault:
 #   cp docs/agent-profiles/examples/config-env.toml .stashbase/agents/
 #   stashbase agent validate --profile config-env
 #   stashbase agent run --profile config-env -- env

@@ -22,11 +22,8 @@ ignored-secrets:
 
 # Optional secret matching context
 match:
-  project:
-    # Project name or ID
-    identifier: null
-    # Environment names/IDs/folder selectors
-    environments: []
+  # Vault name or ID
+  vault: null
   # Local files to match potential secrets against
   files: []
 "#;

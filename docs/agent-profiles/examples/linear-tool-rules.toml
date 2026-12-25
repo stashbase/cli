@@ -14,8 +14,7 @@
 egress_hosts = ["api.anthropic.com", "platform.claude.com", "mcp.linear.app"]
 
 [secrets]
-project = "my-project"
-environment = "development"
+vault = "my-app-development"
 
 [secrets.LINEAR_API_KEY]
 env = "LINEAR_API_KEY"
