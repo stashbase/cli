@@ -34,6 +34,8 @@ Glob and `re:` regex entries (see [Agent Profiles](agent-profiles.md#filesystem-
 
 The agent inherits your shell's environment, except `STASHBASE_API_KEY`, the source names of the profile's secret bindings and proxy variables (the sandbox sets its own). A token you exported (`GITHUB_TOKEN`, `OPENAI_API_KEY`) reaches the agent as a real value. `agent run` warns about credential-looking variables and `agent validate` lists them (see [Agent Profiles](agent-profiles.md#inherited-shell-variables)).
 
+On Linux, a sandboxed run also keeps the folders above a denied path in place: the agent can't rename or delete them ("Device or resource busy"), since the rule would no longer match in the next run. Moving a file between top-level folders (`/tmp` to `/home`) is a copy there, as between separate filesystems. The run creates an empty `.stashbase/agents` folder in the working directory when there is none, so the agent can't add a profile for its next run.
+
 Existing file descriptors and data already in process memory remain unrestricted.
 
 Network egress goes through the loopback credential proxy and `egress_hosts`/`deny_hosts`, and the native backend also enforces it at the network layer, so a process that ignores `HTTPS_PROXY`/`HTTP_PROXY` and opens a raw connection (`curl --noproxy '*'`) can't get past the proxy:
