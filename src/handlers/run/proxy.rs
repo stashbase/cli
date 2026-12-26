@@ -2519,6 +2519,22 @@ fn proxy_request(
                 ));
             }
         }
+        // The path the MCP rules know this endpoint by, however it was written.
+        let mcp_endpoint = mcp_endpoint_path(&state.policy, host.as_deref(), request.uri().path());
+        // An upgraded connection is copied as is, past the tool rules. MCP over
+        // HTTP has no use for one, and a server is free to ignore the offer.
+        if matching_mcp_rule(
+            &state.policy,
+            host.as_deref(),
+            request.method(),
+            &mcp_endpoint,
+        )
+        .is_some()
+        {
+            for name in ["upgrade", "connection", "http2-settings"] {
+                request.headers_mut().remove(name);
+            }
+        }
         // Reqwest deliberately does not support HTTP upgrade responses. Coding agents
         // such as Codex use a WSS connection for streaming, so tunnel an upgraded
         // connection after applying the same destination and placeholder checks.
@@ -2571,7 +2587,7 @@ fn proxy_request(
         request.headers_mut().remove(MCP_INSPECTION_HEADER);
         let mut headers = request.headers().clone();
         let mcp_path = request.uri().path().to_owned();
-        let mcp_rule = matching_mcp_rule(&state.policy, host.as_deref(), &method, &mcp_path);
+        let mcp_rule = matching_mcp_rule(&state.policy, host.as_deref(), &method, &mcp_endpoint);
         let mut mcp_method = None;
         let mut mcp_tool_for_audit = None;
         // `Incoming` is converted into a data stream without collecting it. Reqwest
@@ -2661,7 +2677,7 @@ fn proxy_request(
             Ok(bytes) if mcp_request => {
                 let mcp_tool = mcp_tool_name(&bytes);
                 if let Err(denial) =
-                    authorize_mcp_request(&bytes, &state.policy, host.as_deref(), &mcp_path)
+                    authorize_mcp_request(&bytes, &state.policy, host.as_deref(), &mcp_endpoint)
                 {
                     state.record_mcp_tool_with_request(
                         &request_id,
@@ -2886,7 +2902,7 @@ fn proxy_request(
                             &bytes,
                             &state.policy,
                             host.as_deref(),
-                            &mcp_path,
+                            &mcp_endpoint,
                         )
                         .unwrap_or(bytes),
                         Err(error) => {
@@ -2928,7 +2944,7 @@ fn proxy_request(
                         redact_stream(upstream.bytes_stream(), redactor, redaction_audit),
                         state.policy.clone(),
                         host.clone(),
-                        mcp_path.clone(),
+                        mcp_endpoint.clone(),
                     );
                     let body = StreamBody::new(AuditedResponseStream::new(
                         filtered,
@@ -4334,6 +4350,88 @@ fn policy_allows_egress(policy: &ProxyPolicy, host: &str) -> bool {
         .allowed_egress_hosts
         .iter()
         .any(|allowed| allowed == "*" || host_matches(allowed, host))
+}
+
+/// The path to check the MCP rules with. A server may treat `//mcp`, `/mcp/`,
+/// `/%6dcp` or `/x/../mcp` as `/mcp`, so a path that isn't configured as
+/// written is compared by what it can stand for, and the configured path is
+/// returned. A path that stands for no endpoint is returned unchanged.
+fn mcp_endpoint_path(policy: &ProxyPolicy, host: Option<&str>, path: &str) -> String {
+    let Some(host) = host else {
+        return path.to_owned();
+    };
+    let patterns = policy
+        .mcp_rules
+        .iter()
+        .filter(|rule| rule.hosts.iter().any(|allowed| host_matches(allowed, host)))
+        .flat_map(|rule| &rule.paths)
+        .map(|pattern| pattern.trim())
+        .collect::<Vec<_>>();
+    // Two endpoints may differ only in spelling: the exact one wins.
+    if patterns.iter().any(|pattern| path_matches(pattern, path)) {
+        return path.to_owned();
+    }
+    let canonical = canonical_mcp_path(path);
+    let stands_for = |ignore_case: bool| {
+        let fold = |path: String| {
+            if ignore_case {
+                path.to_ascii_lowercase()
+            } else {
+                path
+            }
+        };
+        let path = fold(canonical.clone());
+        patterns
+            .iter()
+            .find(|pattern| match pattern.strip_suffix('*') {
+                // `/mcp/*` covers `/mcp/` as well, which is `/mcp` here.
+                Some(prefix) => {
+                    let mut folder = fold(canonical_mcp_path(prefix));
+                    if prefix.ends_with('/') && !folder.ends_with('/') {
+                        folder.push('/');
+                    }
+                    format!("{path}/").starts_with(&folder)
+                }
+                None => fold(canonical_mcp_path(pattern)) == path,
+            })
+            .map(|pattern| pattern.trim_end_matches('*').to_owned())
+    };
+    stands_for(false)
+        .or_else(|| stands_for(true))
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// `path` decoded, without empty and dot segments or `;` parameters.
+fn canonical_mcp_path(path: &str) -> String {
+    let decoded = percent_decode(path).replace('\\', "/");
+    let mut segments = Vec::new();
+    for segment in decoded.split('/') {
+        match segment.split(';').next().unwrap_or_default() {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            name => segments.push(name),
+        }
+    }
+    format!("/{}", segments.join("/"))
+}
+
+fn percent_decode(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let value = (bytes[index] == b'%')
+            .then(|| bytes.get(index + 1..index + 3))
+            .flatten()
+            .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        decoded.push(value.unwrap_or(bytes[index]));
+        index += if value.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 fn matching_mcp_rule<'a>(
@@ -7754,6 +7852,130 @@ mod tests {
             Some("1")
         );
         proxy.stop().await;
+    }
+
+    /// Sends a tool call byte for byte through the proxy, to a server with
+    /// tool rules on `/mcp`. Returns the status line and the path it reached.
+    async fn raw_tool_call(target: &str, headers: &str, tool: &str) -> (String, Option<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (requests, mut received) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let requests = requests.clone();
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let _ = requests.send(request.uri().path().to_owned());
+                    async {
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"{}"))))
+                    }
+                });
+                tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
+            }
+        });
+        let mut policy = mcp_test_policy();
+        policy.mcp_rules = vec![endpoint_rule("/mcp", "read")];
+        policy.allowed_egress_hosts = HashSet::from(["127.0.0.1".to_owned()]);
+        policy.egress_hosts_configured = true;
+        policy.strict_deny = true;
+        let proxy = Proxy::start(HashMap::new(), policy, None).await.unwrap();
+        let url = reqwest::Url::parse(&proxy.child_env()["HTTP_PROXY"]).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", url.port().unwrap()))
+            .await
+            .unwrap();
+        let body = tools_call(tool, serde_json::json!({}));
+        let request = format!(
+            "POST http://{address}{target} HTTP/1.1\r\nHost: {address}\r\n{headers}\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut buffer = vec![0; 4096];
+        let count = timeout(Duration::from_secs(5), stream.read(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        let status = String::from_utf8_lossy(&buffer[..count])
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        proxy.stop().await;
+        (status, received.try_recv().ok())
+    }
+
+    fn endpoint_rule(path: &str, tool: &str) -> AgentMcpRule {
+        AgentMcpRule {
+            effect: AgentHttpRuleEffect::Allow,
+            hosts: vec!["127.0.0.1".to_owned()],
+            paths: vec![path.to_owned()],
+            tools: vec![tool.to_owned()],
+            arguments: Default::default(),
+            allow_fields: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_rules_hold_however_the_endpoint_is_written() {
+        for target in [
+            "/mcp",
+            "/mcp?x=1",
+            "/x/../mcp",
+            "/x/%2e%2e/mcp",
+            "//mcp",
+            "/mcp/",
+            "/%6dcp",
+            "/MCP",
+            "/mcp;x=1",
+        ] {
+            let (status, reached) = raw_tool_call(target, "", "delete").await;
+            assert!(status.contains("403"), "{target}: {status}");
+            assert_eq!(reached, None, "{target}");
+        }
+        let (status, reached) = raw_tool_call("/mcp/", "", "read").await;
+        assert!(status.contains("200"), "{status}");
+        assert_eq!(reached.as_deref(), Some("/mcp/"));
+        // Another endpoint on the same host has no tool rules.
+        let (status, _) = raw_tool_call("/mcp-other", "", "delete").await;
+        assert!(status.contains("200"), "{status}");
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_rules_hold_for_requests_offering_an_upgrade() {
+        let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\n";
+        let (status, reached) = raw_tool_call("/mcp", upgrade, "delete").await;
+        assert!(status.contains("403"), "{status}");
+        assert_eq!(reached, None);
+        let (status, reached) = raw_tool_call("/mcp", upgrade, "read").await;
+        assert!(status.contains("200"), "{status}");
+        assert_eq!(reached.as_deref(), Some("/mcp"));
+    }
+
+    #[test]
+    fn mcp_endpoint_path_prefers_the_exact_endpoint() {
+        let mut policy = mcp_test_policy();
+        policy.mcp_rules = vec![
+            endpoint_rule("/mcp", "a"),
+            endpoint_rule("/MCP", "b"),
+            endpoint_rule("/team/*", "c"),
+            endpoint_rule("/slash/", "d"),
+        ];
+        let resolve = |path| mcp_endpoint_path(&policy, Some("127.0.0.1"), path);
+        for (path, endpoint) in [
+            ("/MCP", "/MCP"),
+            ("/MCP/", "/MCP"),
+            ("//mcp", "/mcp"),
+            ("/team/a", "/team/a"),
+            ("//team/a", "/team/"),
+            ("/slash", "/slash/"),
+            ("/teams", "/teams"),
+            ("/other/", "/other/"),
+        ] {
+            assert_eq!(resolve(path), endpoint, "{path}");
+        }
+        assert_eq!(
+            mcp_endpoint_path(&policy, Some("example.com"), "//mcp"),
+            "//mcp"
+        );
     }
 
     #[tokio::test]
