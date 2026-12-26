@@ -34,7 +34,7 @@ Glob and `re:` regex entries (see [Agent Profiles](agent-profiles.md#filesystem-
 
 The agent inherits your shell's environment, except `STASHBASE_API_KEY`, the source names of the profile's secret bindings and proxy variables (the sandbox sets its own). A token you exported (`GITHUB_TOKEN`, `OPENAI_API_KEY`) reaches the agent as a real value. `agent run` warns about credential-looking variables and `agent validate` lists them (see [Agent Profiles](agent-profiles.md#inherited-shell-variables)).
 
-On macOS, a sandboxed agent can't have the system run something for it, since that would run outside the sandbox: `open` (apps, files and URLs), Apple Events (`osascript` controlling another app) and submitting `launchd` jobs all fail. When a tool wants to open your browser, for example to log in, copy the URL it prints and open it yourself.
+On macOS, a sandboxed agent can't have the system run something for it, since that would run outside the sandbox: `open` (apps, files and URLs), Apple Events (`osascript` controlling another app) and submitting `launchd` jobs all fail. When a tool wants to open your browser, for example to log in, copy the URL it prints and open it yourself. For Codex, use `codex login --device-auth`: its normal login needs a local callback server, which the sandbox refuses unless the profile sets `allow_network_listeners = true`.
 
 Existing file descriptors and data already in process memory remain unrestricted.
 
