@@ -878,7 +878,7 @@ fn sandbox_command_with_filesystem_policy(
                 )
                 .unwrap_or_default();
             format!(
-                "(deny network-inbound)\n            (deny network-outbound){inbound_rule}\n            (allow network-outbound (remote ip \"localhost:{proxy_port}\"))"
+                "(deny network-inbound)\n            (deny network-outbound){inbound_rule}\n            (allow network-outbound (remote ip \"localhost:{proxy_port}\"))\n            {LAUNCH_RULES}"
             )
         } else {
             String::new()
@@ -956,6 +956,13 @@ fn sandbox_command_with_filesystem_policy(
     }
 }
 
+/// Ways to have macOS run something for the agent. It would run outside the
+/// sandbox, with neither the network nor the filesystem rules: opening an app,
+/// file or URL (`open`), controlling another app (Apple Events, `osascript`)
+/// and submitting a launchd job.
+#[cfg(target_os = "macos")]
+const LAUNCH_RULES: &str = "(deny lsopen appleevent-send job-creation)";
+
 #[cfg(target_os = "macos")]
 fn codex_workspace_rules(
     boundary: CodexSandboxBoundary,
@@ -998,6 +1005,11 @@ fn codex_workspace_rules(
     format!("\n            {}", rules.join("\n            "))
 }
 
+/// Seatbelt matches a file by its current path, so renaming a denied file or
+/// a folder above it would take it out from under the rule. The rules denying
+/// that use `file-write-unlink` (a rename's source, or a delete). The folders
+/// above are matched as `literal`, so other files in them can still be
+/// renamed and deleted.
 #[cfg(target_os = "macos")]
 pub(crate) fn denied_file_rules(
     deny_read: &[String],
@@ -1029,17 +1041,28 @@ pub(crate) fn denied_file_rules(
                         }
                     }
                     for path in paths {
-                        rules.push(format!(
-                            "(deny {operation} ({matcher} \"{}\"))",
-                            escape_sbpl_path(&path)
-                        ));
+                        let filter = format!("({matcher} \"{}\")", escape_sbpl_path(&path));
+                        rules.push(format!("(deny {operation} {filter})"));
+                        // `file-write*` already includes the unlink.
+                        if operation == "file-read*" {
+                            rules.push(format!("(deny file-write-unlink {filter})"));
+                        }
+                        if let Some(parent) = Path::new(&path).parent() {
+                            rules.extend(keep_folders_in_place(parent));
+                        }
                     }
                     continue;
                 }
-                super::fs_rules::FsRule::Pattern { regex, .. } => {
+                // Only the folders above the pattern's fixed prefix can be
+                // listed; matches further down aren't known up front.
+                super::fs_rules::FsRule::Pattern { regex, root, .. } => {
+                    rules.extend(keep_folders_in_place(&root));
                     format!("(regex \"{}\")", escape_sbpl_path(&regex))
                 }
             };
+            if operation == "file-read*" {
+                rules.push(format!("(deny file-write-unlink {filter})"));
+            }
             rules.push(format!("(deny {operation} {filter})"));
         }
     }
@@ -1050,6 +1073,21 @@ pub(crate) fn denied_file_rules(
     } else {
         Ok(format!("\n            {}", rules.join("\n            ")))
     }
+}
+
+/// Rules against renaming or deleting `folder` and every folder above it.
+#[cfg(target_os = "macos")]
+fn keep_folders_in_place(folder: &Path) -> Vec<String> {
+    folder
+        .ancestors()
+        .filter(|folder| folder.parent().is_some())
+        .map(|folder| {
+            format!(
+                "(deny file-write-unlink (literal \"{}\"))",
+                escape_sbpl_path(&folder.to_string_lossy())
+            )
+        })
+        .collect()
 }
 
 /// `path` with symlinks resolved. A path that doesn't exist yet resolves
@@ -1385,7 +1423,9 @@ fn bubblewrap_command(
         "--chdir".to_owned(),
         current_dir.to_string_lossy().into_owned(),
     ];
+    let mut protected = Vec::new();
     let read_paths = super::fs_rules::expand_policy_entries(denied_read_paths, current_dir, None)?;
+    protected.extend(read_paths.iter().cloned());
     for path in &read_paths {
         if PathBuf::from(path).is_dir() {
             args.extend(["--tmpfs".to_owned(), path.clone()]);
@@ -1419,8 +1459,18 @@ fn bubblewrap_command(
             }
             continue;
         }
+        protected.push(path.clone());
         args.extend(["--ro-bind".to_owned(), path.clone(), path]);
     }
+    // Right after `--bind / /`, under every other mount.
+    let root_bind = args
+        .windows(3)
+        .position(|window| window == ["--bind", "/", "/"])
+        .expect("the root is always bound");
+    args.splice(
+        root_bind + 3..root_bind + 3,
+        super::folder_pins::pin_folder_args(protected.iter().map(String::as_str)),
+    );
     if let Some((socket, proxy)) = network {
         // Only loopback inside; the bridge carries the proxy's address across (see net_bridge).
         // A PID namespace of its own too: sharing the host's, the agent could reach processes
@@ -2015,6 +2065,76 @@ mod tests {
         assert!(!denied.success());
     }
 
+    /// An app opened from the sandbox would run without it, enforced for real
+    /// by Seatbelt with a tiny app that only writes a file.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sandbox_cannot_open_apps() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command, time::Duration};
+
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("stashbase-open-{}", uuid::Uuid::new_v4()));
+        let app = |name: &str| {
+            let contents = root.join(format!("{name}.app/Contents"));
+            fs::create_dir_all(contents.join("MacOS")).unwrap();
+            let program = contents.join("MacOS/run");
+            let marker = root.join(format!("{name}.ran"));
+            fs::write(
+                &program,
+                format!("#!/bin/sh\necho ran > '{}'\n", marker.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(
+                contents.join("Info.plist"),
+                format!(
+                    "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\
+                     <key>CFBundleExecutable</key><string>run</string>\
+                     <key>CFBundleIdentifier</key><string>dev.stashbase.test.{name}</string>\
+                     <key>CFBundlePackageType</key><string>APPL</string>\
+                     <key>LSUIElement</key><true/></dict></plist>"
+                ),
+            )
+            .unwrap();
+            (root.join(format!("{name}.app")), marker)
+        };
+        let appears = |marker: &std::path::Path| {
+            (0..50).any(|_| {
+                std::thread::sleep(Duration::from_millis(100));
+                marker.exists()
+            })
+        };
+        let (plain, plain_ran) = app("plain");
+        let (boxed, boxed_ran) = app("boxed");
+
+        let env_vars = HashMap::from([(
+            "HTTPS_PROXY".to_owned(),
+            "http://127.0.0.1:12345".to_owned(),
+        )]);
+        let (program, args) = sandbox_command("/usr/bin/open", true, false, &env_vars).unwrap();
+        let sandboxed = Command::new(program)
+            .args(args)
+            .arg("-g")
+            .arg(&boxed)
+            .output()
+            .unwrap();
+        // `open` itself must be what failed, not the sandbox around it.
+        let stderr = String::from_utf8_lossy(&sandboxed.stderr);
+        assert!(!stderr.contains("sandbox-exec:"), "{stderr}");
+        assert!(!sandboxed.status.success(), "{stderr}");
+
+        // Without a login session nothing can be opened, sandboxed or not.
+        let _ = Command::new("/usr/bin/open").arg("-g").arg(&plain).output();
+        if appears(&plain_ran) {
+            assert!(!boxed_ran.exists(), "the app ran outside the sandbox");
+        } else {
+            eprintln!("note: `open` doesn't work here without the sandbox either");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_sandbox_allows_inbound_only_when_profile_opted_in() {
@@ -2025,6 +2145,9 @@ mod tests {
         let (_, denied) = sandbox_command("/usr/bin/true", true, false, &env_vars).unwrap();
         let (_, allowed) = sandbox_command("/usr/bin/true", true, true, &env_vars).unwrap();
 
+        for args in [&denied, &allowed] {
+            assert!(args[1].contains("(deny lsopen appleevent-send job-creation)"));
+        }
         assert!(!denied[1].contains("(allow network-bind"));
         assert!(allowed[1].contains("(allow network-inbound (local ip \"localhost:*\"))"));
         assert!(allowed[1].contains("(allow network-outbound (remote ip \"localhost:*\"))"));
@@ -2282,6 +2405,94 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Renaming a denied file or a folder above it must not lift the rule,
+    /// enforced for real by Seatbelt.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_filesystem_policy_survives_renames() {
+        use std::{fs, process::Command};
+
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("stashbase-rename-{}", uuid::Uuid::new_v4()));
+        for dir in ["a/secret", "b/locked", "c", "other"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("a/secret/key"), "TOPSECRET").unwrap();
+        fs::write(root.join("a/free.txt"), "free").unwrap();
+        fs::write(root.join("b/locked/file"), "before").unwrap();
+        fs::write(root.join("c/x.pem"), "TOPSECRET").unwrap();
+
+        let (program, args) = sandbox_command_with_filesystem_policy(
+            "/bin/sh",
+            false,
+            false,
+            &HashMap::new(),
+            &["a/secret".to_owned(), "c/*.pem".to_owned()],
+            &["b/locked".to_owned()],
+            CodexSandboxBoundary::FullAccess,
+            &root,
+            &[],
+        )
+        .unwrap();
+        let run = |script: &str| {
+            Command::new(&program)
+                .args(&args)
+                .args(["-c", script])
+                .current_dir(&root)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+        };
+
+        // Ordinary work still goes through, also next to a denied folder.
+        let allowed = run("mv a/free.txt a/moved.txt && rm a/moved.txt && mv other renamed");
+        assert!(
+            allowed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&allowed.stderr)
+        );
+        for script in [
+            "mv a moved; cat moved/secret/key",
+            "mv a/secret moved; cat moved/key",
+            "mv a/secret/key moved; cat moved",
+            "mv c moved; cat moved/x.pem",
+            "mv c/x.pem moved; cat moved",
+        ] {
+            let output = run(script);
+            assert!(!output.status.success(), "{script}");
+            assert!(output.stdout.is_empty(), "{script}");
+        }
+        run("mv b moved && echo changed > moved/locked/file; mv moved b");
+        assert_eq!(
+            fs::read_to_string(root.join("b/locked/file")).unwrap(),
+            "before"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_denied_paths_and_the_folders_above_them_cannot_be_renamed() {
+        let rules = super::denied_file_rules(
+            &["/srv/app/secret".to_owned(), "/srv/keys/*.pem".to_owned()],
+            &["/srv/data/locked".to_owned()],
+            std::path::Path::new("/work"),
+        )
+        .unwrap();
+        for rule in [
+            "(deny file-write-unlink (subpath \"/srv/app/secret\"))",
+            "(deny file-write-unlink (literal \"/srv/app\"))",
+            "(deny file-write-unlink (literal \"/srv/keys\"))",
+            "(deny file-write-unlink (literal \"/srv/data\"))",
+            "(deny file-write-unlink (literal \"/srv\"))",
+        ] {
+            assert!(rules.contains(rule), "missing {rule} in {rules}");
+        }
+        assert!(!rules.contains("(literal \"/\")"), "{rules}");
+    }
+
     /// The native `--worktree` protections, enforced for real by Seatbelt:
     /// the agent can commit in its worktree but not touch the user's
     /// checkout or the git files host git executes.
@@ -2531,6 +2742,68 @@ mod tests {
             ])
         }));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Renaming a folder above a denied path must not lift the rule or make
+    /// room for a replacement, enforced for real by bubblewrap.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bubblewrap_keeps_folders_above_denied_paths_in_place() {
+        if super::bubblewrap_enforcement_error().is_some() {
+            eprintln!("skipping: bubblewrap can't start here");
+            return;
+        }
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("stashbase-bwrap-rename-{}", uuid::Uuid::new_v4()));
+        for dir in ["a/secret", "repo/.stashbase/agents", "other"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("a/secret/key"), "TOPSECRET").unwrap();
+        let profile = root.join("repo/.stashbase/agents/coding.toml");
+        std::fs::write(&profile, "original").unwrap();
+        std::fs::write(root.join("other/file"), "x").unwrap();
+
+        let (program, args) = super::bubblewrap_command(
+            "sh",
+            &["a/secret".to_owned()],
+            &["repo/.stashbase/agents".to_owned()],
+            &root,
+            None,
+        )
+        .unwrap();
+        let run = |script: &str| {
+            std::process::Command::new(&program)
+                .args(&args)
+                .args(["-c", script])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+        };
+
+        let allowed = run(
+            "mv other/file a/file && ln a/file repo/.stashbase/file && mv a/file other/ \
+             && mv other renamed && rm -r renamed",
+        );
+        assert!(
+            allowed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&allowed.stderr)
+        );
+        for script in [
+            "mv a moved",
+            "mv a/secret moved",
+            "mv repo moved",
+            "mv repo/.stashbase moved",
+            "rm -rf repo/.stashbase",
+            "cat a/secret/key",
+        ] {
+            assert!(!run(script).status.success(), "{script}");
+        }
+        assert!(root.join("a/secret/key").is_file());
+        assert_eq!(std::fs::read_to_string(&profile).unwrap(), "original");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]

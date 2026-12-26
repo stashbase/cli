@@ -278,6 +278,30 @@ fn agent_config_protected_paths(
     entries
 }
 
+/// Creates the folders of `agent_config_protected_paths` that are missing.
+/// bubblewrap and Docker can only protect a path that exists, so without this an agent
+/// could create the folder and a profile in it for its next run. The empty
+/// folders stay: removing one could lift the protection of another run that
+/// is still going. Where creating one fails, the agent can't create it either.
+fn create_agent_config_folders(config_dir: Option<&Path>, cwd: &Path) {
+    // A failure isn't fatal: bubblewrap_command warns about a missing path.
+    let _ = std::fs::create_dir_all(cwd.join(".stashbase").join("agents"));
+    let Some(dir) = config_dir else {
+        return;
+    };
+    let mut private = std::fs::DirBuilder::new();
+    private.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+    for name in [
+        crate::config::config::GLOBAL_AGENT_PROFILES_DIR,
+        "audit",
+        crate::handlers::agent::sessions::SESSIONS_DIR,
+    ] {
+        let _ = private.create(dir.join(name));
+    }
+}
+
 /// `path` with symlinks resolved. A path that doesn't exist yet resolves
 /// through its parent, so a file created later is still covered.
 fn real_path(path: &Path) -> Option<std::path::PathBuf> {
@@ -1360,6 +1384,21 @@ pub async fn handle_cli(args: Cli) -> Exit {
                     let config_dir = crate::config::config::get_config_path()
                         .ok()
                         .and_then(|path| path.parent().map(Path::to_path_buf));
+                    match policy.backend {
+                        // The container never sees the config directory.
+                        crate::models::agent::SandboxBackend::Docker => {
+                            create_agent_config_folders(None, &std::env::current_dir()?);
+                        }
+                        crate::models::agent::SandboxBackend::Native
+                            if cfg!(target_os = "linux") =>
+                        {
+                            create_agent_config_folders(
+                                config_dir.as_deref(),
+                                &std::env::current_dir()?,
+                            );
+                        }
+                        crate::models::agent::SandboxBackend::Native => {}
+                    }
                     policy.denied_write_paths.extend(agent_config_protected_paths(
                         config_dir.as_deref(),
                         &std::env::current_dir()?,
@@ -3416,6 +3455,26 @@ arguments = { mode = "draft" }
             .map(|path| path.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         assert_eq!(entries, expected);
+    }
+
+    #[test]
+    fn missing_agent_config_folders_are_created_and_existing_files_kept() {
+        let root =
+            std::env::temp_dir().join(format!("stashbase-config-dirs-{}", uuid::Uuid::new_v4()));
+        let (config, repo) = (root.join("config"), root.join("repo"));
+        std::fs::create_dir_all(config.join("agents")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(config.join("agents/coding.toml"), "kept").unwrap();
+
+        super::create_agent_config_folders(Some(&config), &repo);
+
+        assert!(repo.join(".stashbase/agents").is_dir());
+        assert!(config.join("audit").is_dir());
+        assert_eq!(
+            std::fs::read_to_string(config.join("agents/coding.toml")).unwrap(),
+            "kept"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

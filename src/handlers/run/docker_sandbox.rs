@@ -1034,6 +1034,9 @@ pub(crate) fn docker_run_command(
         denied_read_paths,
         denied_write_paths,
     )?;
+    // After every mount of a host folder the agent works in.
+    let pins = super::docker_pins::pin_mount_args(&args);
+    args.extend(pins);
     append_ca_bundle_mount(&mut args, &cwd_str, env_vars)?;
     append_agent_hook_shim_mount(&mut args, env_vars)?;
     append_mcp_broker_mount(&mut args, network, env_vars)?;
@@ -4476,6 +4479,90 @@ mod tests {
         assert!(!exists(&inside), "the worktree's volume is removed");
         assert!(exists(&unrelated), "a sibling path's volume is kept");
         let _ = remove_volume(&unrelated);
+    }
+
+    /// End to end against a real container: the agent can't move a protected
+    /// path away by renaming a folder above it, can't reach a hidden one
+    /// through the pins, and can still move everything else around.
+    #[test]
+    #[cfg(unix)]
+    fn folders_above_protected_paths_stay_in_place_in_a_container() {
+        let _guard = docker_daemon_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if docker_enforcement_error().is_some() {
+            eprintln!("skipping: Docker not available in this environment");
+            return;
+        }
+        ensure_default_sandbox_image_for_tests();
+
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("stashbase-pinned-{}", uuid::Uuid::new_v4()));
+        let (repo, extra) = (root.join("repo"), root.join("extra"));
+        for folder in ["a/b/secret", ".stashbase/agents", "plain", "other"] {
+            std::fs::create_dir_all(repo.join(folder)).unwrap();
+        }
+        std::fs::create_dir_all(extra.join(".git/hooks")).unwrap();
+        std::fs::write(repo.join("a/b/secret/key"), "TOPSECRET").unwrap();
+        std::fs::write(repo.join("file"), "file").unwrap();
+        let path = |name: &str| repo.join(name).to_string_lossy().into_owned();
+
+        let network = DockerRunNetwork {
+            name: format!("stashbase-pins-test-{}", uuid::Uuid::new_v4().simple()),
+            gateway_ip: "172.30.0.1".to_owned(),
+        };
+        let script = format!(
+            "test -e a/b/secret/key && exit 10; \
+             test -d /run/stashbase-pins/0 || exit 11; \
+             grep -rqs TOPSECRET /run/stashbase-pins && exit 12; \
+             mv a moved 2>/dev/null && exit 13; \
+             mv a/b moved 2>/dev/null && exit 14; \
+             mv .stashbase moved 2>/dev/null && exit 15; \
+             mv '{git}' '{git}.old' 2>/dev/null && exit 16; \
+             node -e \"const fs = require('fs'); fs.renameSync('file', 'a/b/file'); \
+             fs.linkSync('a/b/file', 'linked'); fs.renameSync('plain', 'other/plain')\" || exit 17; \
+             exit 0",
+            git = extra.join(".git").display()
+        );
+        let (program, mut args) = docker_run_command(
+            "sh",
+            &network,
+            &repo,
+            None,
+            &[path("a/b/secret")],
+            &[path(".stashbase/agents")],
+            &std::collections::HashMap::new(),
+            false,
+            DEFAULT_SANDBOX_IMAGE,
+            None,
+            None,
+            &[],
+            &[super::super::extra_paths::ResolvedExtraPath {
+                path: extra.clone(),
+                read_only: false,
+            }],
+        )
+        .unwrap();
+        // The mounts are what's tested: no network, so no firewall container.
+        let namespace = format!("container:{}", netns_holder_name(&network));
+        let at = args.iter().position(|arg| *arg == namespace).unwrap();
+        args[at] = "none".to_owned();
+        args.extend(["-c".to_owned(), script]);
+        let output = std::process::Command::new(program)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "container script failed with {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(repo.join("a/b/secret/key").is_file());
+        assert!(repo.join("other/plain").is_dir() && repo.join("linked").is_file());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// End to end against a real container, with the layout a `--worktree`

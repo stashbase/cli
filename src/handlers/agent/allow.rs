@@ -59,6 +59,10 @@ fn egress_fix(
         "mcp_tool_denied" => Err(
             "the MCP server's allow_tools or tool_rules decided this; edit them by hand".to_owned(),
         ),
+        "address_denied" => Err(format!(
+            "{host} resolves to an address on this machine, a cloud metadata address or one in \
+             deny_hosts; if the agent needs it, add that IP address to egress_hosts by hand"
+        )),
         "filesystem_denied" => {
             Err("[filesystem] deny_read/deny_write decided this; edit it by hand".to_owned())
         }
@@ -774,6 +778,7 @@ paths = ["/repos/o/r/*"]
             "MCP delete_repo on stdio server github"
         );
         assert!(refused(event("filesystem_denied")).contains("[filesystem]"));
+        assert!(refused(event("address_denied")).contains("IP address"));
     }
 
     #[test]

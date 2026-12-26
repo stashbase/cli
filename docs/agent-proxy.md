@@ -9,11 +9,11 @@ When you run `stashbase agent run --profile coding -- codex`, Stashbase:
 1. Loads your profile and the secrets it references.
 2. Starts a temporary HTTP proxy on localhost.
 3. Passes placeholders to Codex (e.g., `**STASHBASE_GH_TOKEN**`) instead of real credentials.
-4. When Codex sends a request with that placeholder in an `Authorization: Bearer` header, the proxy replaces it with the actual token **only if** the destination is in the profile's allow list.
+4. When Codex sends a request with that placeholder in an `Authorization: Bearer` header, the proxy replaces it with the actual token **only if** the destination is in the profile's allow list. A request whose `Host` header names another site than its destination is refused, since a server shared by several sites could hand the credential to the wrong one.
 5. Requests to unapproved hosts are denied. Audit logs record every decision.
 6. The proxy stops and cleans up when Codex exits.
 
-This design keeps raw secrets out of the agent's process memory and environment variables. The proxy itself necessarily handles the real secret in memory. This makes it less likely the agent accidentally exposes credentials through its environment or logs, which contain only placeholders. If an approved API echoes a credential back, the proxy replaces it with its placeholder in the response (the raw value and its base64 and URL-encoded forms). It can't recognize a value the API changes in other ways, so only approve hosts you trust with the credential.
+This design keeps raw secrets out of the agent's process memory and environment variables. The proxy itself necessarily handles the real secret in memory. This makes it less likely the agent accidentally exposes credentials through its environment or logs, which contain only placeholders. If an approved API echoes a credential back, the proxy replaces it with its placeholder in the response (the raw value and its base64 and URL-encoded forms). It can't recognize a value the API changes in other ways, or one sent inside an open WebSocket connection, so only approve hosts you trust with the credential.
 
 ## Profile Syntax and Configuration
 

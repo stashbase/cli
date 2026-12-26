@@ -1,6 +1,10 @@
+mod address_guard;
+mod docker_pins;
 pub mod docker_sandbox;
 pub mod entry;
 pub mod extra_paths;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod folder_pins;
 pub mod format;
 pub mod fs_rules;
 pub mod mcp_stdio;

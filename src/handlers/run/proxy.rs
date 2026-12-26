@@ -64,13 +64,14 @@ use crate::{
     handlers::agent::policy::{
         authorize_secret_request, could_allow_with_body, first_unlisted_field,
         first_unmet_condition, host_matches, normalize_secret_http_policy,
-        parse_json_with_unique_keys, read_request_body, secret_policy_needs_body, RequestBody,
-        SecretAuthorization, SecretAuthorizationDecision, SecretHttpPolicy,
+        parse_json_with_unique_keys, percent_decode, read_request_body, secret_policy_needs_body,
+        RequestBody, SecretAuthorization, SecretAuthorizationDecision, SecretHttpPolicy,
     },
     models::agent::{AgentHttpRuleEffect, AgentMcpRule, SandboxBackend},
     REQUEST_TIMEOUT_SECS,
 };
 
+use super::address_guard::{AddressDenied, AddressGuard};
 use super::routing::{RemoteMode, RemoteRouting};
 #[cfg(test)]
 use crate::models::agent::AgentHttpRule;
@@ -552,6 +553,8 @@ impl ProxyAuditLog {
     }
 }
 
+const RESPONSE_NOT_INSPECTABLE: &str = "The response to a request carrying a credential used a content encoding the Agent Proxy can't inspect";
+
 /// Where a redaction in a response is recorded.
 struct RedactionAudit {
     audit_log: Option<ProxyAuditLog>,
@@ -578,20 +581,42 @@ impl RedactionAudit {
     }
 }
 
-type ResponseStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+type ResponseStream<E = reqwest::Error> = Pin<Box<dyn Stream<Item = Result<Bytes, E>> + Send>>;
+
+/// Replaces real credential values in header values. Returns whether any was.
+fn redact_headers(redactor: &super::redact::Redactor, headers: &mut HeaderMap) -> bool {
+    let mut redacted = false;
+    for value in headers.values_mut() {
+        if let Some(clean) = redactor.redact(value.as_bytes()) {
+            if let Ok(clean) = HeaderValue::from_bytes(&clean) {
+                *value = clean;
+                redacted = true;
+            }
+        }
+    }
+    redacted
+}
+
+/// Whether a response body is encoded, so that a credential in it can't be seen.
+fn body_is_encoded(headers: &HeaderMap) -> bool {
+    headers
+        .get(hyper::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| !value.trim().eq_ignore_ascii_case("identity"))
+}
 
 /// `inner` with real credential values replaced by their placeholders. The
 /// redaction is recorded once, when the body ends.
-fn redact_stream(
-    inner: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+fn redact_stream<E: Send + 'static>(
+    inner: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
     redactor: Option<Arc<super::redact::Redactor>>,
     audit: RedactionAudit,
-) -> ResponseStream {
+) -> ResponseStream<E> {
     let Some(redactor) = redactor else {
         return Box::pin(inner);
     };
     let state = (
-        Box::pin(inner) as ResponseStream,
+        Box::pin(inner) as ResponseStream<E>,
         super::redact::StreamRedactor::new(redactor),
         audit,
         false,
@@ -1274,6 +1299,8 @@ struct ProxyState {
     /// Replaces real credential values the upstream echoes back in a
     /// response. `None` when no value is held locally (remote sessions).
     redactor: Option<Arc<super::redact::Redactor>>,
+    /// Opens the proxy's direct connections, checking what a name resolves to.
+    address_guard: AddressGuard,
 }
 
 impl ProxyState {
@@ -1611,9 +1638,12 @@ impl Proxy {
             None
         };
         let revocation_path = Arc::new(RwLock::new(None));
+        let address_guard = AddressGuard::new(policy.clone(), revocation_path.clone());
+        client_builder = client_builder.dns_resolver(address_guard.clone());
         let mcp_broker = Arc::new(RwLock::new(None));
         let redactor = super::redact::Redactor::new(placeholders.iter()).map(Arc::new);
         let state = ProxyState {
+            address_guard,
             redactor,
             secrets: Arc::new(placeholders),
             policy,
@@ -2185,9 +2215,19 @@ fn proxy_request(
                 }
                 let target =
                     split_authority(&authority, true).unwrap_or_else(|| (authority.clone(), 443));
-                match TcpStream::connect((target.0.as_str(), target.1)).await {
+                match state.address_guard.connect(&target.0, target.1).await {
                     Ok(stream) => Some(stream),
                     Err(error) => {
+                        if let Some(denied) = AddressDenied::find(&error) {
+                            return Ok(state.address_denied_response(
+                                denied,
+                                &new_local_request_id(),
+                                Some(host_from_authority(&authority)),
+                                &Method::CONNECT,
+                                None,
+                                started,
+                            ));
+                        }
                         debug!("direct CONNECT to {authority} failed: {error:#}");
                         state.record_audit(
                             "connect_failed",
@@ -2431,6 +2471,25 @@ fn proxy_request(
                     ));
                 }
             };
+        // A server shared by many sites picks one by the name in the request,
+        // so that name has to be the destination the credential was allowed for.
+        if secret_name.is_some() && names_another_host(&request, host.as_deref()) {
+            state.record_audit_with_request(
+                &request_id,
+                "credential_host_mismatch",
+                host.as_deref(),
+                Some(request.method()),
+                secret_name.as_deref(),
+                Some(StatusCode::MISDIRECTED_REQUEST),
+                Some(started.elapsed()),
+            );
+            return Ok(proxy_error_response_with_id(
+                StatusCode::MISDIRECTED_REQUEST,
+                "proxy.credential_host_mismatch",
+                "Agent Proxy applies credentials only when the Host header names the destination. Remove the custom Host header.",
+                Some(&request_id),
+            ));
+        }
         // A credential sent over plain HTTP would cross the network readable
         // by anyone on the path. Loopback stays allowed for local servers.
         // Only credentials this proxy injects: in remote mode the Agent Proxy
@@ -2519,6 +2578,16 @@ fn proxy_request(
                 ));
             }
         }
+        let mcp_path = request.uri().path().to_owned();
+        let is_mcp_endpoint =
+            !matching_mcp_rules(&state.policy, host.as_deref(), &mcp_path).is_empty();
+        // An upgraded connection is copied as is, past the tool rules. MCP over
+        // HTTP has no use for one, and a server is free to ignore the offer.
+        if is_mcp_endpoint {
+            for name in ["upgrade", "connection", "http2-settings"] {
+                request.headers_mut().remove(name);
+            }
+        }
         // Reqwest deliberately does not support HTTP upgrade responses. Coding agents
         // such as Codex use a WSS connection for streaming, so tunnel an upgraded
         // connection after applying the same destination and placeholder checks.
@@ -2570,8 +2639,31 @@ fn proxy_request(
             is_authorized_mcp_inspection(request.headers(), &state.mcp_inspection_token);
         request.headers_mut().remove(MCP_INSPECTION_HEADER);
         let mut headers = request.headers().clone();
-        let mcp_path = request.uri().path().to_owned();
-        let mcp_rule = matching_mcp_rule(&state.policy, host.as_deref(), &method, &mcp_path);
+        // Only POST bodies go through the tool rules, so nothing else may carry one.
+        if is_mcp_endpoint
+            && method != Method::POST
+            && (![Method::GET, Method::HEAD, Method::OPTIONS, Method::DELETE].contains(&method)
+                || !hyper::body::Body::is_end_stream(request.body()))
+        {
+            state.record_mcp_tool_with_request(
+                &request_id,
+                "mcp_tool_denied",
+                None,
+                host.as_deref(),
+                Some(&mcp_path),
+                Some(&method),
+                None,
+                Some(StatusCode::FORBIDDEN),
+                Some(started.elapsed()),
+                Some("mcp_method_denied"),
+            );
+            return Ok(proxy_error_response_with_id(
+                StatusCode::FORBIDDEN,
+                "proxy.mcp_tool_not_allowed",
+                "MCP messages must be sent to this endpoint with POST",
+                Some(&request_id),
+            ));
+        }
         let mut mcp_method = None;
         let mut mcp_tool_for_audit = None;
         // `Incoming` is converted into a data stream without collecting it. Reqwest
@@ -2579,7 +2671,7 @@ fn proxy_request(
         // streaming uploads retain their incremental delivery to the upstream.
         let request_bytes = Arc::new(AtomicU64::new(0));
         let request_byte_counter = request_bytes.clone();
-        let mcp_request = mcp_rule.is_some() && method == Method::POST;
+        let mcp_request = is_mcp_endpoint && method == Method::POST;
         // Ok holds a buffered body; Err keeps the body for streaming.
         let incoming = request.into_body();
         let buffered: std::result::Result<Bytes, Incoming> =
@@ -2819,10 +2911,7 @@ fn proxy_request(
                 let mut headers = upstream.headers().clone();
                 // A body still encoded here (an encoding the client can't
                 // decode) can't be scanned for a reflected credential.
-                let encoded = headers
-                    .get(hyper::header::CONTENT_ENCODING)
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|value| !value.trim().eq_ignore_ascii_case("identity"));
+                let encoded = body_is_encoded(&headers);
                 if redactor.is_some() && encoded && secret_name.is_some() {
                     state.record_audit_with_request(
                         &request_id,
@@ -2836,7 +2925,7 @@ fn proxy_request(
                     return Ok(proxy_error_response_with_id(
                         StatusCode::BAD_GATEWAY,
                         "proxy.response_not_inspectable",
-                        "The response to a request carrying a credential used a content encoding the Agent Proxy can't inspect",
+                        RESPONSE_NOT_INSPECTABLE,
                         Some(&request_id),
                     ));
                 }
@@ -2850,16 +2939,7 @@ fn proxy_request(
                     request_id: request_id.clone(),
                 };
                 if let Some(redactor) = &redactor {
-                    let mut redacted_headers = false;
-                    for value in headers.values_mut() {
-                        if let Some(clean) = redactor.redact(value.as_bytes()) {
-                            if let Ok(clean) = HeaderValue::from_bytes(&clean) {
-                                *value = clean;
-                                redacted_headers = true;
-                            }
-                        }
-                    }
-                    if redacted_headers {
+                    if redact_headers(redactor, &mut headers) {
                         redaction_audit.record();
                     }
                     // Replacing a value changes the body's length.
@@ -2870,7 +2950,7 @@ fn proxy_request(
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_ascii_lowercase);
                 let filter_mcp_list = mcp_method.as_deref() == Some("tools/list")
-                    && mcp_rule.is_some()
+                    && is_mcp_endpoint
                     && !mcp_inspection;
                 let mcp_json_response = filter_mcp_list
                     && content_type
@@ -2981,6 +3061,16 @@ fn proxy_request(
                 Ok(response)
             }
             Err(error) => {
+                if let Some(denied) = AddressDenied::find(&error) {
+                    return Ok(state.address_denied_response(
+                        denied,
+                        &request_id,
+                        host.as_deref(),
+                        &method,
+                        secret_name.as_deref(),
+                        started,
+                    ));
+                }
                 debug!(
                     "proxy could not forward request to destination: {}",
                     host.as_deref().unwrap_or("unknown")
@@ -3807,9 +3897,19 @@ async fn forward_upgrade(
             ));
         }
     };
-    let stream = match TcpStream::connect(format!("{hostname}:{port}")).await {
+    let stream = match state.address_guard.connect(&hostname, port).await {
         Ok(stream) => stream,
-        Err(_) => {
+        Err(error) => {
+            if let Some(denied) = AddressDenied::find(&error) {
+                return Ok(state.address_denied_response(
+                    denied,
+                    &new_local_request_id(),
+                    host.as_deref(),
+                    request.method(),
+                    secret_name.as_deref(),
+                    started,
+                ));
+            }
             return Ok(upgrade_error_response(
                 &state,
                 host.as_deref(),
@@ -3874,6 +3974,13 @@ where
 {
     // `Proxy-Connection` is meaningful only between a client and its proxy.
     request.headers_mut().remove("proxy-connection");
+    let method = request.method().clone();
+    let redactor = state.redactor.clone();
+    // Nothing is decoded here, so a response that may repeat the credential
+    // has to come unencoded to be read.
+    if redactor.is_some() && secret_name.is_some() {
+        request.headers_mut().remove(hyper::header::ACCEPT_ENCODING);
+    }
     let client_upgrade = hyper::upgrade::on(&mut request);
     let (mut sender, connection) = match client_http1::handshake(TokioIo::new(stream)).await {
         Ok(connection) => connection,
@@ -3903,8 +4010,44 @@ where
         }
     };
     let status = upstream.status();
-    let headers = upstream.headers().clone();
+    let mut headers = upstream.headers().clone();
+    let redaction_audit = RedactionAudit {
+        audit_log: state.audit_log.clone(),
+        host: host.clone(),
+        method,
+        secret_name: secret_name.clone(),
+        status,
+        request_id: new_local_request_id(),
+    };
+    if let Some(redactor) = &redactor {
+        if redact_headers(redactor, &mut headers) {
+            redaction_audit.record();
+        }
+    }
     if status != StatusCode::SWITCHING_PROTOCOLS {
+        // The server answered the request instead of switching protocols, so
+        // this is an ordinary response.
+        let encoded = body_is_encoded(&headers);
+        if redactor.is_some() && encoded && secret_name.is_some() {
+            state.record_audit(
+                "credential_response_unreadable",
+                host.as_deref(),
+                None,
+                secret_name.as_deref(),
+                Some(StatusCode::BAD_GATEWAY),
+                Some(started.elapsed()),
+            );
+            return Ok(proxy_error_response(
+                StatusCode::BAD_GATEWAY,
+                "proxy.response_not_inspectable",
+                RESPONSE_NOT_INSPECTABLE,
+            ));
+        }
+        let redactor = redactor.filter(|_| !encoded);
+        if redactor.is_some() {
+            // Replacing a value changes the body's length.
+            headers.remove(hyper::header::CONTENT_LENGTH);
+        }
         state.record_audit(
             "upgrade_rejected",
             host.as_deref(),
@@ -3913,7 +4056,12 @@ where
             Some(status),
             Some(started.elapsed()),
         );
-        let body = StreamBody::new(upstream.into_body().into_data_stream().map(|chunk| {
+        let body = redact_stream(
+            upstream.into_body().into_data_stream(),
+            redactor,
+            redaction_audit,
+        );
+        let body = StreamBody::new(body.map(|chunk| {
             chunk
                 .map(Frame::data)
                 .map_err(|error| -> BoxError { Box::new(error) })
@@ -4220,6 +4368,35 @@ impl ProxyState {
                 || self.host_allowed_mid_run(host))
     }
 
+    /// The 403 for an allowed host that resolves to an address it may not
+    /// lead to (see `address_guard`), recorded as `address_denied`.
+    fn address_denied_response(
+        &self,
+        denied: &AddressDenied,
+        request_id: &str,
+        host: Option<&str>,
+        method: &Method,
+        secret_name: Option<&str>,
+        started: Instant,
+    ) -> Response<ProxyBody> {
+        debug!("{denied}");
+        self.record_audit_with_request(
+            request_id,
+            "address_denied",
+            host,
+            Some(method),
+            secret_name,
+            Some(StatusCode::FORBIDDEN),
+            Some(started.elapsed()),
+        );
+        self.policy_denial_response(
+            "proxy.address_not_allowed",
+            &denied.to_string(),
+            request_id,
+            host,
+        )
+    }
+
     fn policy_denial_response(
         &self,
         code: &str,
@@ -4314,7 +4491,7 @@ impl ProxyState {
     }
 }
 
-fn policy_allows_connect(policy: &ProxyPolicy, host: &str) -> bool {
+pub(super) fn policy_allows_connect(policy: &ProxyPolicy, host: &str) -> bool {
     policy
         .secret_policies
         .values()
@@ -4336,18 +4513,158 @@ fn policy_allows_egress(policy: &ProxyPolicy, host: &str) -> bool {
         .any(|allowed| allowed == "*" || host_matches(allowed, host))
 }
 
-fn matching_mcp_rule<'a>(
+/// The path to check the MCP rules with. A server may treat `//mcp`, `/mcp/`,
+/// `/%6dcp` or `/x/../mcp` as `/mcp`, so a path that isn't configured as
+/// written is compared by what it can stand for: first with, then without its
+/// case. A configured endpoint wins over a wildcard, and a longer wildcard over
+/// a shorter one, so a broad rule never hides a narrower one. A path that
+/// stands for no endpoint is returned unchanged.
+fn mcp_endpoint_path(policy: &ProxyPolicy, host: Option<&str>, path: &str) -> String {
+    let Some(host) = host else {
+        return path.to_owned();
+    };
+    let (wildcards, endpoints): (Vec<_>, Vec<_>) = policy
+        .mcp_rules
+        .iter()
+        .filter(|rule| rule.hosts.iter().any(|allowed| host_matches(allowed, host)))
+        .flat_map(|rule| &rule.paths)
+        .map(|pattern| pattern.trim())
+        .partition(|pattern| pattern.ends_with('*'));
+    let canonical = canonical_mcp_path(path);
+    let endpoint = endpoints
+        .iter()
+        .find(|pattern| **pattern == path)
+        .or_else(|| {
+            endpoints
+                .iter()
+                .find(|pattern| canonical_mcp_path(pattern) == canonical)
+        })
+        .or_else(|| {
+            endpoints.iter().find(|pattern| {
+                canonical_mcp_path(pattern).to_lowercase() == canonical.to_lowercase()
+            })
+        });
+    if let Some(endpoint) = endpoint {
+        return (*endpoint).to_owned();
+    }
+
+    let mut prefixes = wildcards
+        .iter()
+        .filter_map(|pattern| pattern.strip_suffix('*'))
+        .collect::<Vec<_>>();
+    prefixes.sort_by_key(|prefix| std::cmp::Reverse(prefix.len()));
+    let covers = |prefix: &str, ignore_case: bool| {
+        // `/mcp/*` covers `/mcp/` as well, which is `/mcp` here.
+        let mut folder = canonical_mcp_path(prefix);
+        if prefix.ends_with('/') && !folder.ends_with('/') {
+            folder.push('/');
+        }
+        let path = format!("{canonical}/");
+        if ignore_case {
+            path.to_lowercase().starts_with(&folder.to_lowercase())
+        } else {
+            path.starts_with(&folder)
+        }
+    };
+    let written = prefixes.iter().find(|prefix| path.starts_with(**prefix));
+    let stands_for = prefixes
+        .iter()
+        .find(|prefix| covers(prefix, false))
+        .or_else(|| prefixes.iter().find(|prefix| covers(prefix, true)));
+    match (written, stands_for) {
+        (written, Some(prefix)) if written.is_none_or(|written| written.len() < prefix.len()) => {
+            (*prefix).to_owned()
+        }
+        _ => path.to_owned(),
+    }
+}
+
+/// `path` decoded, without empty and dot segments or `;` parameters.
+fn canonical_mcp_path(path: &str) -> String {
+    let decoded = percent_decode(path).replace('\\', "/");
+    let mut segments = Vec::new();
+    for segment in decoded.split('/') {
+        match segment.split(';').next().unwrap_or_default() {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            name => segments.push(name),
+        }
+    }
+    format!("/{}", segments.join("/"))
+}
+
+/// Whether `path`, once decoded, ends in a slash or a dot segment.
+fn ends_in_folder(path: &str) -> bool {
+    let decoded = percent_decode(path).replace('\\', "/");
+    let last = decoded.rsplit('/').next().unwrap_or_default();
+    matches!(last.split(';').next().unwrap_or_default(), "" | "." | "..")
+}
+
+/// Whether a deny rule's pattern covers any spelling of `path`. Unlike an
+/// allow, a deny isn't given up for another endpoint that fits the path better.
+fn mcp_deny_covers(pattern: &str, path: &str) -> bool {
+    if path_matches(pattern, path) {
+        return true;
+    }
+    let fold = |path: &str, folder: bool| {
+        let mut path = canonical_mcp_path(path).to_lowercase();
+        if folder && !path.ends_with('/') {
+            path.push('/');
+        }
+        path
+    };
+    let pattern = pattern.trim();
+    match pattern.strip_suffix('*') {
+        Some(prefix) => {
+            fold(path, ends_in_folder(path)).starts_with(&fold(prefix, prefix.ends_with('/')))
+        }
+        None => fold(pattern, false) == fold(path, false),
+    }
+}
+
+/// The rules of the MCP endpoint `path` stands for; empty when it is not one.
+fn matching_mcp_rules<'a>(
     policy: &'a ProxyPolicy,
     host: Option<&str>,
-    method: &Method,
     path: &str,
-) -> Option<&'a AgentMcpRule> {
-    let host = host?;
-    policy.mcp_rules.iter().find(|rule| {
-        rule.hosts.iter().any(|allowed| host_matches(allowed, host))
-            && rule.paths.iter().any(|pattern| path_matches(pattern, path))
-            && (method == Method::POST || method == Method::GET)
-    })
+) -> Vec<&'a AgentMcpRule> {
+    let Some(host) = host else {
+        return Vec::new();
+    };
+    let endpoint = mcp_endpoint_path(policy, Some(host), path);
+    policy
+        .mcp_rules
+        .iter()
+        .filter(|rule| {
+            rule.hosts.iter().any(|allowed| host_matches(allowed, host))
+                && rule.paths.iter().any(|pattern| {
+                    path_matches(pattern, &endpoint)
+                        || (rule.effect == AgentHttpRuleEffect::Deny
+                            && mcp_deny_covers(pattern, path))
+                })
+        })
+        .collect()
+}
+
+/// Whether an MCP message has a protocol key in another case, such as `Method`.
+/// Some servers ignore case and would read it in place of the one checked here.
+fn has_miscased_mcp_keys(message: &serde_json::Value) -> bool {
+    let miscased = |value: Option<&serde_json::Value>, names: &[&str]| {
+        value
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|object| {
+                object.keys().any(|key| {
+                    // `ſ` is an `s` to parsers that ignore case.
+                    let folded = key.to_lowercase().replace('ſ', "s");
+                    !names.contains(&key.as_str()) && names.contains(&folded.as_str())
+                })
+            })
+    };
+    miscased(Some(message), &["jsonrpc", "id", "method", "params"])
+        || (message.get("method").and_then(serde_json::Value::as_str) == Some("tools/call")
+            && miscased(message.get("params"), &["name", "arguments"]))
 }
 
 fn is_authorized_mcp_inspection(headers: &HeaderMap, expected_token: &str) -> bool {
@@ -4396,6 +4713,7 @@ impl McpDenial {
             "invalid_json"
                 | "batch_request"
                 | "duplicate_key"
+                | "miscased_key"
                 | "missing_tool_name"
                 | "arguments_not_object"
         )
@@ -4408,13 +4726,8 @@ pub(super) fn authorize_mcp_request(
     host: Option<&str>,
     path: &str,
 ) -> std::result::Result<(), McpDenial> {
-    let endpoint_matches = |rule: &AgentMcpRule| {
-        rule.hosts
-            .iter()
-            .any(|allowed| host.is_some_and(|host| host_matches(allowed, host)))
-            && rule.paths.iter().any(|pattern| path_matches(pattern, path))
-    };
-    if !policy.mcp_rules.iter().any(endpoint_matches) {
+    let rules = matching_mcp_rules(policy, host, path);
+    if rules.is_empty() {
         return Ok(());
     }
     let value: serde_json::Value = serde_json::from_slice(body)
@@ -4431,6 +4744,12 @@ pub(super) fn authorize_mcp_request(
         return Err(McpDenial::new(
             "MCP request body repeats an object key",
             "duplicate_key",
+        ));
+    }
+    if has_miscased_mcp_keys(&value) {
+        return Err(McpDenial::new(
+            "MCP request body has a protocol key in the wrong case",
+            "miscased_key",
         ));
     }
     let Some(method) = value.get("method").and_then(serde_json::Value::as_str) else {
@@ -4467,13 +4786,11 @@ pub(super) fn authorize_mcp_request(
         )
     };
     let tool_matches = |rule: &AgentMcpRule| {
-        endpoint_matches(rule)
-            && rule
-                .tools
-                .iter()
-                .any(|candidate_tool| candidate_tool == "*" || candidate_tool == tool)
+        rule.tools
+            .iter()
+            .any(|candidate_tool| candidate_tool == "*" || candidate_tool == tool)
     };
-    if let Some(rule) = policy.mcp_rules.iter().find(|rule| {
+    if let Some(rule) = rules.iter().find(|rule| {
         rule.effect == AgentHttpRuleEffect::Deny
             && tool_matches(rule)
             && (arguments.is_none()
@@ -4503,8 +4820,7 @@ pub(super) fn authorize_mcp_request(
             format!("deny_condition_matched:{}", fields.join(",")),
         ));
     }
-    let allow_rules = policy
-        .mcp_rules
+    let allow_rules = rules
         .iter()
         .filter(|rule| rule.effect == AgentHttpRuleEffect::Allow && tool_matches(rule))
         .collect::<Vec<_>>();
@@ -4574,16 +4890,13 @@ pub(super) fn filter_mcp_tools_list_response(
     else {
         return Ok(Bytes::copy_from_slice(body));
     };
+    let rules = matching_mcp_rules(policy, host, path);
     tools.retain(|tool| {
         let Some(name) = tool.get("name").and_then(serde_json::Value::as_str) else {
             return false;
         };
-        let allowed = policy.mcp_rules.iter().any(|rule| {
+        let allowed = rules.iter().any(|rule| {
             rule.effect == AgentHttpRuleEffect::Allow
-                && host.is_some_and(|host| {
-                    rule.hosts.iter().any(|allowed| host_matches(allowed, host))
-                })
-                && rule.paths.iter().any(|pattern| path_matches(pattern, path))
                 && rule
                     .tools
                     .iter()
@@ -4591,13 +4904,9 @@ pub(super) fn filter_mcp_tools_list_response(
         });
         // A deny with argument conditions blocks only some calls, so the tool
         // stays listed.
-        let denied = policy.mcp_rules.iter().any(|rule| {
+        let denied = rules.iter().any(|rule| {
             rule.effect == AgentHttpRuleEffect::Deny
                 && !rule.has_conditions()
-                && host.is_some_and(|host| {
-                    rule.hosts.iter().any(|allowed| host_matches(allowed, host))
-                })
-                && rule.paths.iter().any(|pattern| path_matches(pattern, path))
                 && rule
                     .tools
                     .iter()
@@ -4666,7 +4975,7 @@ fn fingerprint_conditions(
     serde_json::to_string(&(conditions, allow_fields)).unwrap_or_default()
 }
 
-fn policy_denies_host(policy: &ProxyPolicy, host: &str) -> bool {
+pub(super) fn policy_denies_host(policy: &ProxyPolicy, host: &str) -> bool {
     is_reserved_internal_host(host)
         || policy
             .denied_hosts
@@ -4989,6 +5298,30 @@ fn request_host(request: &Request<Incoming>, connect_authority: Option<&str>) ->
                 .map(host_from_authority)
                 .map(str::to_owned)
         })
+}
+
+/// Whether the request itself (its Host header, or a full URL as its target)
+/// names a host other than `host`, the one it is sent to. Ports don't count:
+/// some clients leave them out.
+fn names_another_host<B>(request: &Request<B>, host: Option<&str>) -> bool {
+    let plain = |name: &str| {
+        name.trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    };
+    let host = host.map(plain);
+    let differs = |name: &str| Some(plain(name)) != host;
+    request.uri().host().is_some_and(differs)
+        || request
+            .headers()
+            .get_all(hyper::header::HOST)
+            .iter()
+            .any(|value| match value.to_str() {
+                Ok(value) => differs(host_from_authority(value.trim())),
+                Err(_) => true,
+            })
 }
 
 fn host_from_authority(authority: &str) -> &str {
@@ -7756,6 +8089,182 @@ mod tests {
         proxy.stop().await;
     }
 
+    /// Sends a tool call byte for byte through the proxy, to a server with
+    /// tool rules on `/mcp`. Returns the status line and the path it reached.
+    async fn raw_tool_call(target: &str, headers: &str, tool: &str) -> (String, Option<String>) {
+        raw_mcp_request(
+            "POST",
+            target,
+            headers,
+            &tools_call(tool, serde_json::json!({})),
+        )
+        .await
+    }
+
+    async fn raw_mcp_request(
+        method: &str,
+        target: &str,
+        headers: &str,
+        body: &str,
+    ) -> (String, Option<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (requests, mut received) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let requests = requests.clone();
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let _ = requests.send(request.uri().path().to_owned());
+                    async {
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"{}"))))
+                    }
+                });
+                tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
+            }
+        });
+        let mut policy = mcp_test_policy();
+        policy.mcp_rules = vec![endpoint_rule("/mcp", "read")];
+        policy.allowed_egress_hosts = HashSet::from(["127.0.0.1".to_owned()]);
+        policy.egress_hosts_configured = true;
+        policy.strict_deny = true;
+        let proxy = Proxy::start(HashMap::new(), policy, None).await.unwrap();
+        let url = reqwest::Url::parse(&proxy.child_env()["HTTP_PROXY"]).unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", url.port().unwrap()))
+            .await
+            .unwrap();
+        let request = format!(
+            "{method} http://{address}{target} HTTP/1.1\r\nHost: {address}\r\n{headers}\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut buffer = vec![0; 4096];
+        let count = timeout(Duration::from_secs(5), stream.read(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        let status = String::from_utf8_lossy(&buffer[..count])
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        proxy.stop().await;
+        (status, received.try_recv().ok())
+    }
+
+    fn endpoint_rule(path: &str, tool: &str) -> AgentMcpRule {
+        AgentMcpRule {
+            effect: AgentHttpRuleEffect::Allow,
+            hosts: vec!["127.0.0.1".to_owned()],
+            paths: vec![path.to_owned()],
+            tools: vec![tool.to_owned()],
+            arguments: Default::default(),
+            allow_fields: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_rules_hold_however_the_endpoint_is_written() {
+        for target in [
+            "/mcp",
+            "/mcp?x=1",
+            "/x/../mcp",
+            "/x/%2e%2e/mcp",
+            "//mcp",
+            "/mcp/",
+            "/%6dcp",
+            "/MCP",
+            "/mcp;x=1",
+        ] {
+            let (status, reached) = raw_tool_call(target, "", "delete").await;
+            assert!(status.contains("403"), "{target}: {status}");
+            assert_eq!(reached, None, "{target}");
+        }
+        let (status, reached) = raw_tool_call("/mcp/", "", "read").await;
+        assert!(status.contains("200"), "{status}");
+        assert_eq!(reached.as_deref(), Some("/mcp/"));
+        // Another endpoint on the same host has no tool rules.
+        let (status, _) = raw_tool_call("/mcp-other", "", "delete").await;
+        assert!(status.contains("200"), "{status}");
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_rules_hold_for_requests_offering_an_upgrade() {
+        let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\n";
+        let (status, reached) = raw_tool_call("/mcp", upgrade, "delete").await;
+        assert!(status.contains("403"), "{status}");
+        assert_eq!(reached, None);
+        let (status, reached) = raw_tool_call("/mcp", upgrade, "read").await;
+        assert!(status.contains("200"), "{status}");
+        assert_eq!(reached.as_deref(), Some("/mcp"));
+    }
+
+    #[tokio::test]
+    async fn mcp_endpoints_take_bodies_only_with_post() {
+        let call = tools_call("delete", serde_json::json!({}));
+        for method in ["PUT", "PATCH", "DELETE", "GET"] {
+            let (status, reached) = raw_mcp_request(method, "//mcp", "", &call).await;
+            assert!(status.contains("403"), "{method}: {status}");
+            assert_eq!(reached, None, "{method}");
+        }
+        for method in ["GET", "DELETE"] {
+            let (status, _) = raw_mcp_request(method, "/mcp", "", "").await;
+            assert!(status.contains("200"), "{method}: {status}");
+        }
+    }
+
+    #[test]
+    fn mcp_wildcards_do_not_hide_narrower_endpoints() {
+        let mut policy = mcp_test_policy();
+        policy.mcp_rules = vec![
+            endpoint_rule("/*", "any"),
+            endpoint_rule("/mcp", "exact"),
+            endpoint_rule("/team/*", "team"),
+        ];
+        for (path, tools) in [
+            ("//mcp", vec!["any", "exact"]),
+            ("//team/a", vec!["any", "team"]),
+            ("/other", vec!["any"]),
+        ] {
+            let endpoint = mcp_endpoint_path(&policy, Some("127.0.0.1"), path);
+            let matched = policy
+                .mcp_rules
+                .iter()
+                .filter(|rule| rule.paths.iter().any(|p| path_matches(p, &endpoint)))
+                .map(|rule| rule.tools[0].as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(matched, tools, "{path}");
+        }
+    }
+
+    #[test]
+    fn mcp_endpoint_path_prefers_the_exact_endpoint() {
+        let mut policy = mcp_test_policy();
+        policy.mcp_rules = vec![
+            endpoint_rule("/mcp", "a"),
+            endpoint_rule("/MCP", "b"),
+            endpoint_rule("/team/*", "c"),
+            endpoint_rule("/slash/", "d"),
+        ];
+        let resolve = |path| mcp_endpoint_path(&policy, Some("127.0.0.1"), path);
+        for (path, endpoint) in [
+            ("/MCP", "/MCP"),
+            ("/MCP/", "/MCP"),
+            ("//mcp", "/mcp"),
+            ("/team/a", "/team/a"),
+            ("//team/a", "/team/"),
+            ("/slash", "/slash/"),
+            ("/teams", "/teams"),
+            ("/other/", "/other/"),
+        ] {
+            assert_eq!(resolve(path), endpoint, "{path}");
+        }
+        assert_eq!(
+            mcp_endpoint_path(&policy, Some("example.com"), "//mcp"),
+            "//mcp"
+        );
+    }
+
     #[tokio::test]
     async fn redirects_reauthorize_the_credential_for_the_redirected_path() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8137,6 +8646,10 @@ mod tests {
             stdio_mcp_servers: Default::default(),
         };
         let state = ProxyState {
+            address_guard: AddressGuard::new(
+                ProxyPolicy::permissive(),
+                Arc::new(RwLock::new(None)),
+            ),
             redactor: None,
             secrets: Arc::new(HashMap::new()),
             policy,
@@ -8192,6 +8705,10 @@ mod tests {
             stdio_mcp_servers: Default::default(),
         };
         let state = ProxyState {
+            address_guard: AddressGuard::new(
+                ProxyPolicy::permissive(),
+                Arc::new(RwLock::new(None)),
+            ),
             redactor: None,
             secrets: Arc::new(HashMap::new()),
             policy,
@@ -8383,6 +8900,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redacts_a_credential_reflected_to_a_request_offering_an_upgrade() {
+        for (encoding, status) in [
+            (None, StatusCode::OK),
+            (Some("x-custom"), StatusCode::BAD_GATEWAY),
+        ] {
+            let (address, accept_encoding) = start_echo_backend(encoding).await;
+            let proxy = Proxy::start(
+                HashMap::from([("GH_TOKEN".to_owned(), "real-token-123".to_owned())]),
+                ProxyPolicy::permissive(),
+                None,
+            )
+            .await
+            .unwrap();
+
+            let response = proxy_client(&proxy)
+                .get(format!("http://{address}/headers"))
+                .header(AUTHORIZATION, "Bearer **STASHBASE_GH_TOKEN**")
+                .header(hyper::header::ACCEPT_ENCODING, "x-agent-only")
+                .header(hyper::header::CONNECTION, "upgrade")
+                .header(hyper::header::UPGRADE, "websocket")
+                .send()
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), status);
+            let headers = format!("{:?}", response.headers());
+            assert!(!headers.contains("real-token-123"), "{headers}");
+            let body = response.text().await.unwrap();
+            assert!(!body.contains("real-token-123"), "{body}");
+            if status == StatusCode::OK {
+                assert!(headers.contains("**STASHBASE_GH_TOKEN**"), "{headers}");
+                assert!(body.contains("Bearer **STASHBASE_GH_TOKEN**"), "{body}");
+            }
+            assert_eq!(accept_encoding.await.unwrap(), None);
+            proxy.stop().await;
+        }
+    }
+
+    #[tokio::test]
     async fn refuses_a_credential_response_it_cannot_decode() {
         let (address, _) = start_echo_backend(Some("x-custom")).await;
         let proxy = Proxy::start(
@@ -8405,6 +8961,94 @@ mod tests {
         assert!(body.contains("proxy.response_not_inspectable"), "{body}");
         assert!(!body.contains("real-token-123"), "{body}");
         proxy.stop().await;
+    }
+
+    #[test]
+    fn a_request_may_name_only_its_destination() {
+        let names_another = |uri: &str, names: &[&str], host: &str| {
+            let mut request = Request::builder().uri(uri);
+            for name in names {
+                request = request.header(HOST, *name);
+            }
+            names_another_host(&request.body(()).unwrap(), Some(host))
+        };
+        for (uri, names, host) in [
+            ("/", &["api.github.com"][..], "api.github.com"),
+            ("/", &["API.GitHub.com.:443"], "api.github.com"),
+            ("/", &[], "api.github.com"),
+            ("/", &["[::1]:8080"], "::1"),
+            (
+                "http://api.github.com:80/",
+                &["api.github.com"],
+                "api.github.com",
+            ),
+        ] {
+            assert!(!names_another(uri, names, host), "{uri} {names:?}");
+        }
+        for (uri, names) in [
+            ("/", &["elsewhere.example"][..]),
+            ("/", &["api.github.com", "elsewhere.example"]),
+            ("/", &["api.github.com.elsewhere.example"]),
+            ("/", &[""]),
+            ("http://elsewhere.example/", &["api.github.com"]),
+        ] {
+            assert!(
+                names_another(uri, names, "api.github.com"),
+                "{uri} {names:?}"
+            );
+        }
+    }
+
+    /// Sends a request naming `host` to a local server through the proxy.
+    /// Returns the proxy's status and the Authorization the server received.
+    async fn send_naming_host(
+        host: Option<&str>,
+        authorization: &str,
+        upgrade: bool,
+    ) -> (StatusCode, Option<String>) {
+        let (address, mut received) = start_backend().await;
+        let proxy = Proxy::start(
+            HashMap::from([("GH_TOKEN".to_owned(), "real-token-123".to_owned())]),
+            ProxyPolicy::permissive(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut request = proxy_client(&proxy)
+            .get(format!("http://{address}/"))
+            .header(AUTHORIZATION, authorization);
+        if let Some(host) = host {
+            request = request.header(HOST, host);
+        }
+        if upgrade {
+            request = request
+                .header(hyper::header::CONNECTION, "upgrade")
+                .header(hyper::header::UPGRADE, "websocket");
+        }
+        let status = request.send().await.unwrap().status();
+        proxy.stop().await;
+        (status, received.try_recv().ok().flatten())
+    }
+
+    #[tokio::test]
+    async fn a_credential_is_not_sent_with_a_host_header_naming_another_site() {
+        let placeholder = "Bearer **STASHBASE_GH_TOKEN**";
+        for upgrade in [false, true] {
+            let (status, received) =
+                send_naming_host(Some("elsewhere.example"), placeholder, upgrade).await;
+            assert_eq!(received, None, "upgrade: {upgrade}");
+            assert_eq!(status, StatusCode::MISDIRECTED_REQUEST);
+        }
+        // The destination's own name works, with or without its port.
+        for host in [None, Some("127.0.0.1")] {
+            let (status, received) = send_naming_host(host, placeholder, false).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(received.as_deref(), Some("Bearer real-token-123"));
+        }
+        // Without a credential the header is the agent's business.
+        let (status, received) = send_naming_host(Some("elsewhere.example"), "own", false).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(received.as_deref(), Some("own"));
     }
 
     #[tokio::test]
@@ -8647,6 +9291,59 @@ mod tests {
         assert!(status.contains("200"), "{status}");
         // Bytes reach the destination untouched: no TLS is terminated here,
         // so clients see the real certificate.
+        stream.write_all(b"ping").await.unwrap();
+        let mut echoed = [0; 4];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
+        proxy.stop().await;
+    }
+
+    /// Allows a name that resolves to loopback, but not loopback itself.
+    fn loopback_name_policy() -> ProxyPolicy {
+        let mut policy = ProxyPolicy::permissive();
+        policy.egress_hosts_configured = true;
+        policy.allowed_egress_hosts = HashSet::from(["app.loopback.test".to_owned()]);
+        policy
+    }
+
+    #[tokio::test]
+    async fn an_allowed_name_resolving_to_loopback_is_refused() {
+        let backend = echo_server().await;
+        let proxy = Proxy::start(HashMap::new(), loopback_name_policy(), None)
+            .await
+            .unwrap();
+        let target = format!("app.loopback.test:{}", backend.port());
+
+        let (_, status) = raw_connect(&proxy, &target).await;
+        assert!(status.contains("403"), "{status}");
+
+        let client = proxy_client(&proxy);
+        let url = format!("http://{target}/");
+        for request in [
+            client.get(&url),
+            client
+                .get(&url)
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket"),
+        ] {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = response.text().await.unwrap();
+            assert!(body.contains("proxy.address_not_allowed"), "{body}");
+        }
+        proxy.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_name_resolving_to_loopback_works_when_the_address_is_allowed() {
+        let backend = echo_server().await;
+        let mut policy = loopback_name_policy();
+        policy.allowed_egress_hosts.insert("127.0.0.1".to_owned());
+        let proxy = Proxy::start(HashMap::new(), policy, None).await.unwrap();
+
+        let target = format!("app.loopback.test:{}", backend.port());
+        let (mut stream, status) = raw_connect(&proxy, &target).await;
+        assert!(status.contains("200"), "{status}");
         stream.write_all(b"ping").await.unwrap();
         let mut echoed = [0; 4];
         stream.read_exact(&mut echoed).await.unwrap();

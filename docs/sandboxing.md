@@ -29,10 +29,18 @@ Paths use explicit prefixes: `~` for home, relative paths for the current direct
 `stashbase doctor` shows which of these a run would use (`Native sandbox`) and whether the `secret_scan` hook can confine its scan (`Hook sandbox`), with what to install when one is missing.
 
 Glob and `re:` regex entries (see [Agent Profiles](agent-profiles.md#filesystem-network-restrictions-and-sandbox-backends)) are enforced differently per platform:
-- **macOS**: Seatbelt matches them natively on every access, including files created during the run.
+- **macOS**: Seatbelt matches them natively on every access, including files created during the run. A folder inside the pattern's area can still be renamed: moved out of that area, its files no longer match. Deny the folder itself when that matters.
 - **Linux**: they're expanded to concrete paths when the run starts, by walking the filesystem from the pattern's fixed prefix (hidden and gitignored files included). Files created during the run aren't covered. The walk stops after 200,000 entries per pattern and prints a warning, so keep a broad pattern like `re:^~/.*` from starting too high in the tree.
 
 The agent inherits your shell's environment, except `STASHBASE_API_KEY`, the source names of the profile's secret bindings and proxy variables (the sandbox sets its own). A token you exported (`GITHUB_TOKEN`, `OPENAI_API_KEY`) reaches the agent as a real value. `agent run` warns about credential-looking variables and `agent validate` lists them (see [Agent Profiles](agent-profiles.md#inherited-shell-variables)).
+
+On Linux, a native run also keeps the folders above a denied path in place: the agent can't rename or delete them ("Device or resource busy"), since the rule would no longer match in the next run. Moving a file between top-level folders (`/tmp` to `/home`) is a copy there, as between separate filesystems. The run creates an empty `.stashbase/agents` folder in the working directory when there is none, so the agent can't add a profile for its next run.
+
+The Docker backend keeps those folders in place too, on every platform, and creates the `.stashbase/agents` folder as well. Moving files in and out of them works as usual. The container has a second, read-only mount of the working directory under `/run/stashbase-pins` for this; denied paths are hidden there as well.
+
+On macOS, denied files and the folders above them can't be renamed or deleted during a run, since moving them would lift the rule. This means the agent can't delete a file listed in `deny_read` either.
+
+On macOS, a sandboxed agent can't have the system run something for it, since that would run outside the sandbox: `open` (apps, files and URLs), Apple Events (`osascript` controlling another app) and submitting `launchd` jobs all fail. When a tool wants to open your browser, for example to log in, copy the URL it prints and open it yourself. For Codex, use `codex login --device-auth`: its normal login needs a local callback server, which the sandbox refuses unless the profile sets `allow_network_listeners = true`.
 
 Existing file descriptors and data already in process memory remain unrestricted.
 
