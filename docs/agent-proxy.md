@@ -9,7 +9,7 @@ When you run `stashbase agent run --profile coding -- codex`, Stashbase:
 1. Loads your profile and the secrets it references.
 2. Starts a temporary HTTP proxy on localhost.
 3. Passes placeholders to Codex (e.g., `**STASHBASE_GH_TOKEN**`) instead of real credentials.
-4. When Codex sends a request with that placeholder in an `Authorization: Bearer` header, the proxy replaces it with the actual token **only if** the destination is in the profile's allow list.
+4. When Codex sends a request with that placeholder in an `Authorization: Bearer` header, the proxy replaces it with the actual token **only if** the destination is in the profile's allow list. A request whose `Host` header names another site than its destination is refused, since a server shared by several sites could hand the credential to the wrong one.
 5. Requests to unapproved hosts are denied. Audit logs record every decision.
 6. The proxy stops and cleans up when Codex exits.
 
