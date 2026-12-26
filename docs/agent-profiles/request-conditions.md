@@ -1,6 +1,6 @@
 # Request Conditions
 
-Host, method, and path rules decide *where* a credential may go. Request conditions also decide based on *what the request sends*: the JSON body of an HTTP request, or the arguments of an MCP tool call. The same `POST /v1/messages` can save a draft or email a customer. The same MCP `save_issue` tool can create an issue or rewrite one. Conditions tell these cases apart.
+Host, method, and path rules decide *where* a credential may go. Request conditions also decide based on *what the request sends*: the JSON body of an HTTP request, or the arguments of an MCP tool call. The same `POST /v1/messages` can save a draft or email a customer. The same MCP tool can create an issue in one team or in any of them. Conditions tell these cases apart.
 
 Conditions are optional keys on rules you already write. A rule without them behaves exactly as before.
 
@@ -125,11 +125,11 @@ allow_fields = []
 **Create but not update.** Many tools and APIs create without an `id` and update with one:
 
 ```toml
-[[mcp_servers.linear.tool_rules]]
+[[mcp_servers.tracker.tool_rules]]
 effect = "allow"
-tools = ["save_issue"]
-arguments = { team = ["Engineering"], id = { absent = true } }
-allow_fields = ["title", "description", "priority"]
+tools = ["save_task"]
+arguments = { project = ["web"], id = { absent = true } }
+allow_fields = ["title", "description"]
 ```
 
 **A carve-out from a broad allow.** Allow everything on an endpoint except one kind of request:

@@ -434,13 +434,14 @@ A tool name often isn't enough: the same tool can draft or send, create or updat
 [mcp_servers.linear]
 url = "https://mcp.linear.app/mcp"
 binding = "LINEAR_API_KEY"
-allow_tools = ["list_issues", "get_issue"]
+allow_tools = ["ListIssues", "ListTeams"]
 
-# Create issues in one team only. save_issue also updates when given an id.
+# Create issues in one team only. ENG is the team's key, as in ENG-123.
 [[mcp_servers.linear.tool_rules]]
 effect = "allow"
-tools = ["save_issue"]
-arguments = { team = ["Engineering"], id = { absent = true } }
+tools = ["CreateIssue"]
+arguments = { "team.key" = ["ENG"] }
+allow_fields = ["title", "description", "priority"]
 ```
 
 Each key under `arguments` is a field of the call's `params.arguments`, with dots for nested objects (`"project.id"`). Each value is one condition:
