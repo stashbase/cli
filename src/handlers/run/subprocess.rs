@@ -998,6 +998,11 @@ fn codex_workspace_rules(
     format!("\n            {}", rules.join("\n            "))
 }
 
+/// Seatbelt matches a file by its current path, so renaming a denied file or
+/// a folder above it would take it out from under the rule. The rules denying
+/// that use `file-write-unlink` (a rename's source, or a delete). The folders
+/// above are matched as `literal`, so other files in them can still be
+/// renamed and deleted.
 #[cfg(target_os = "macos")]
 pub(crate) fn denied_file_rules(
     deny_read: &[String],
@@ -1029,17 +1034,28 @@ pub(crate) fn denied_file_rules(
                         }
                     }
                     for path in paths {
-                        rules.push(format!(
-                            "(deny {operation} ({matcher} \"{}\"))",
-                            escape_sbpl_path(&path)
-                        ));
+                        let filter = format!("({matcher} \"{}\")", escape_sbpl_path(&path));
+                        rules.push(format!("(deny {operation} {filter})"));
+                        // `file-write*` already includes the unlink.
+                        if operation == "file-read*" {
+                            rules.push(format!("(deny file-write-unlink {filter})"));
+                        }
+                        if let Some(parent) = Path::new(&path).parent() {
+                            rules.extend(keep_folders_in_place(parent));
+                        }
                     }
                     continue;
                 }
-                super::fs_rules::FsRule::Pattern { regex, .. } => {
+                // Only the folders above the pattern's fixed prefix can be
+                // listed; matches further down aren't known up front.
+                super::fs_rules::FsRule::Pattern { regex, root, .. } => {
+                    rules.extend(keep_folders_in_place(&root));
                     format!("(regex \"{}\")", escape_sbpl_path(&regex))
                 }
             };
+            if operation == "file-read*" {
+                rules.push(format!("(deny file-write-unlink {filter})"));
+            }
             rules.push(format!("(deny {operation} {filter})"));
         }
     }
@@ -1050,6 +1066,21 @@ pub(crate) fn denied_file_rules(
     } else {
         Ok(format!("\n            {}", rules.join("\n            ")))
     }
+}
+
+/// Rules against renaming or deleting `folder` and every folder above it.
+#[cfg(target_os = "macos")]
+fn keep_folders_in_place(folder: &Path) -> Vec<String> {
+    folder
+        .ancestors()
+        .filter(|folder| folder.parent().is_some())
+        .map(|folder| {
+            format!(
+                "(deny file-write-unlink (literal \"{}\"))",
+                escape_sbpl_path(&folder.to_string_lossy())
+            )
+        })
+        .collect()
 }
 
 /// `path` with symlinks resolved. A path that doesn't exist yet resolves
@@ -2280,6 +2311,94 @@ mod tests {
             "before"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Renaming a denied file or a folder above it must not lift the rule,
+    /// enforced for real by Seatbelt.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_filesystem_policy_survives_renames() {
+        use std::{fs, process::Command};
+
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("stashbase-rename-{}", uuid::Uuid::new_v4()));
+        for dir in ["a/secret", "b/locked", "c", "other"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("a/secret/key"), "TOPSECRET").unwrap();
+        fs::write(root.join("a/free.txt"), "free").unwrap();
+        fs::write(root.join("b/locked/file"), "before").unwrap();
+        fs::write(root.join("c/x.pem"), "TOPSECRET").unwrap();
+
+        let (program, args) = sandbox_command_with_filesystem_policy(
+            "/bin/sh",
+            false,
+            false,
+            &HashMap::new(),
+            &["a/secret".to_owned(), "c/*.pem".to_owned()],
+            &["b/locked".to_owned()],
+            CodexSandboxBoundary::FullAccess,
+            &root,
+            &[],
+        )
+        .unwrap();
+        let run = |script: &str| {
+            Command::new(&program)
+                .args(&args)
+                .args(["-c", script])
+                .current_dir(&root)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+        };
+
+        // Ordinary work still goes through, also next to a denied folder.
+        let allowed = run("mv a/free.txt a/moved.txt && rm a/moved.txt && mv other renamed");
+        assert!(
+            allowed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&allowed.stderr)
+        );
+        for script in [
+            "mv a moved; cat moved/secret/key",
+            "mv a/secret moved; cat moved/key",
+            "mv a/secret/key moved; cat moved",
+            "mv c moved; cat moved/x.pem",
+            "mv c/x.pem moved; cat moved",
+        ] {
+            let output = run(script);
+            assert!(!output.status.success(), "{script}");
+            assert!(output.stdout.is_empty(), "{script}");
+        }
+        run("mv b moved && echo changed > moved/locked/file; mv moved b");
+        assert_eq!(
+            fs::read_to_string(root.join("b/locked/file")).unwrap(),
+            "before"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_denied_paths_and_the_folders_above_them_cannot_be_renamed() {
+        let rules = super::denied_file_rules(
+            &["/srv/app/secret".to_owned(), "/srv/keys/*.pem".to_owned()],
+            &["/srv/data/locked".to_owned()],
+            std::path::Path::new("/work"),
+        )
+        .unwrap();
+        for rule in [
+            "(deny file-write-unlink (subpath \"/srv/app/secret\"))",
+            "(deny file-write-unlink (literal \"/srv/app\"))",
+            "(deny file-write-unlink (literal \"/srv/keys\"))",
+            "(deny file-write-unlink (literal \"/srv/data\"))",
+            "(deny file-write-unlink (literal \"/srv\"))",
+        ] {
+            assert!(rules.contains(rule), "missing {rule} in {rules}");
+        }
+        assert!(!rules.contains("(literal \"/\")"), "{rules}");
     }
 
     /// The native `--worktree` protections, enforced for real by Seatbelt:

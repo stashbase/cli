@@ -29,10 +29,12 @@ Paths use explicit prefixes: `~` for home, relative paths for the current direct
 `stashbase doctor` shows which of these a run would use (`Native sandbox`) and whether the `secret_scan` hook can confine its scan (`Hook sandbox`), with what to install when one is missing.
 
 Glob and `re:` regex entries (see [Agent Profiles](agent-profiles.md#filesystem-network-restrictions-and-sandbox-backends)) are enforced differently per platform:
-- **macOS**: Seatbelt matches them natively on every access, including files created during the run.
+- **macOS**: Seatbelt matches them natively on every access, including files created during the run. A folder inside the pattern's area can still be renamed: moved out of that area, its files no longer match. Deny the folder itself when that matters.
 - **Linux**: they're expanded to concrete paths when the run starts, by walking the filesystem from the pattern's fixed prefix (hidden and gitignored files included). Files created during the run aren't covered. The walk stops after 200,000 entries per pattern and prints a warning, so keep a broad pattern like `re:^~/.*` from starting too high in the tree.
 
 The agent inherits your shell's environment, except `STASHBASE_API_KEY`, the source names of the profile's secret bindings and proxy variables (the sandbox sets its own). A token you exported (`GITHUB_TOKEN`, `OPENAI_API_KEY`) reaches the agent as a real value. `agent run` warns about credential-looking variables and `agent validate` lists them (see [Agent Profiles](agent-profiles.md#inherited-shell-variables)).
+
+On macOS, denied files and the folders above them can't be renamed or deleted during a run, since moving them would lift the rule. This means the agent can't delete a file listed in `deny_read` either.
 
 Existing file descriptors and data already in process memory remain unrestricted.
 
