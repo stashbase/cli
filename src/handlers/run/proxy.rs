@@ -2578,11 +2578,12 @@ fn proxy_request(
                 ));
             }
         }
-        // The path the MCP rules know this endpoint by, however it was written.
-        let mcp_endpoint = mcp_endpoint_path(&state.policy, host.as_deref(), request.uri().path());
+        let mcp_path = request.uri().path().to_owned();
+        let is_mcp_endpoint =
+            !matching_mcp_rules(&state.policy, host.as_deref(), &mcp_path).is_empty();
         // An upgraded connection is copied as is, past the tool rules. MCP over
         // HTTP has no use for one, and a server is free to ignore the offer.
-        if matching_mcp_rule(&state.policy, host.as_deref(), &mcp_endpoint).is_some() {
+        if is_mcp_endpoint {
             for name in ["upgrade", "connection", "http2-settings"] {
                 request.headers_mut().remove(name);
             }
@@ -2638,10 +2639,8 @@ fn proxy_request(
             is_authorized_mcp_inspection(request.headers(), &state.mcp_inspection_token);
         request.headers_mut().remove(MCP_INSPECTION_HEADER);
         let mut headers = request.headers().clone();
-        let mcp_path = request.uri().path().to_owned();
-        let mcp_rule = matching_mcp_rule(&state.policy, host.as_deref(), &mcp_endpoint);
         // Only POST bodies go through the tool rules, so nothing else may carry one.
-        if mcp_rule.is_some()
+        if is_mcp_endpoint
             && method != Method::POST
             && (![Method::GET, Method::HEAD, Method::OPTIONS, Method::DELETE].contains(&method)
                 || !hyper::body::Body::is_end_stream(request.body()))
@@ -2672,7 +2671,7 @@ fn proxy_request(
         // streaming uploads retain their incremental delivery to the upstream.
         let request_bytes = Arc::new(AtomicU64::new(0));
         let request_byte_counter = request_bytes.clone();
-        let mcp_request = mcp_rule.is_some() && method == Method::POST;
+        let mcp_request = is_mcp_endpoint && method == Method::POST;
         // Ok holds a buffered body; Err keeps the body for streaming.
         let incoming = request.into_body();
         let buffered: std::result::Result<Bytes, Incoming> =
@@ -2754,7 +2753,7 @@ fn proxy_request(
             Ok(bytes) if mcp_request => {
                 let mcp_tool = mcp_tool_name(&bytes);
                 if let Err(denial) =
-                    authorize_mcp_request(&bytes, &state.policy, host.as_deref(), &mcp_endpoint)
+                    authorize_mcp_request(&bytes, &state.policy, host.as_deref(), &mcp_path)
                 {
                     state.record_mcp_tool_with_request(
                         &request_id,
@@ -2951,7 +2950,7 @@ fn proxy_request(
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_ascii_lowercase);
                 let filter_mcp_list = mcp_method.as_deref() == Some("tools/list")
-                    && mcp_rule.is_some()
+                    && is_mcp_endpoint
                     && !mcp_inspection;
                 let mcp_json_response = filter_mcp_list
                     && content_type
@@ -2967,7 +2966,7 @@ fn proxy_request(
                             &bytes,
                             &state.policy,
                             host.as_deref(),
-                            &mcp_endpoint,
+                            &mcp_path,
                         )
                         .unwrap_or(bytes),
                         Err(error) => {
@@ -3009,7 +3008,7 @@ fn proxy_request(
                         redact_stream(upstream.bytes_stream(), redactor, redaction_audit),
                         state.policy.clone(),
                         host.clone(),
-                        mcp_endpoint.clone(),
+                        mcp_path.clone(),
                     );
                     let body = StreamBody::new(AuditedResponseStream::new(
                         filtered,
@@ -4596,16 +4595,76 @@ fn canonical_mcp_path(path: &str) -> String {
     format!("/{}", segments.join("/"))
 }
 
-fn matching_mcp_rule<'a>(
+/// Whether `path`, once decoded, ends in a slash or a dot segment.
+fn ends_in_folder(path: &str) -> bool {
+    let decoded = percent_decode(path).replace('\\', "/");
+    let last = decoded.rsplit('/').next().unwrap_or_default();
+    matches!(last.split(';').next().unwrap_or_default(), "" | "." | "..")
+}
+
+/// Whether a deny rule's pattern covers any spelling of `path`. Unlike an
+/// allow, a deny isn't given up for another endpoint that fits the path better.
+fn mcp_deny_covers(pattern: &str, path: &str) -> bool {
+    if path_matches(pattern, path) {
+        return true;
+    }
+    let fold = |path: &str, folder: bool| {
+        let mut path = canonical_mcp_path(path).to_lowercase();
+        if folder && !path.ends_with('/') {
+            path.push('/');
+        }
+        path
+    };
+    let pattern = pattern.trim();
+    match pattern.strip_suffix('*') {
+        Some(prefix) => {
+            fold(path, ends_in_folder(path)).starts_with(&fold(prefix, prefix.ends_with('/')))
+        }
+        None => fold(pattern, false) == fold(path, false),
+    }
+}
+
+/// The rules of the MCP endpoint `path` stands for; empty when it is not one.
+fn matching_mcp_rules<'a>(
     policy: &'a ProxyPolicy,
     host: Option<&str>,
     path: &str,
-) -> Option<&'a AgentMcpRule> {
-    let host = host?;
-    policy.mcp_rules.iter().find(|rule| {
-        rule.hosts.iter().any(|allowed| host_matches(allowed, host))
-            && rule.paths.iter().any(|pattern| path_matches(pattern, path))
-    })
+) -> Vec<&'a AgentMcpRule> {
+    let Some(host) = host else {
+        return Vec::new();
+    };
+    let endpoint = mcp_endpoint_path(policy, Some(host), path);
+    policy
+        .mcp_rules
+        .iter()
+        .filter(|rule| {
+            rule.hosts.iter().any(|allowed| host_matches(allowed, host))
+                && rule.paths.iter().any(|pattern| {
+                    path_matches(pattern, &endpoint)
+                        || (rule.effect == AgentHttpRuleEffect::Deny
+                            && mcp_deny_covers(pattern, path))
+                })
+        })
+        .collect()
+}
+
+/// Whether an MCP message has a protocol key in another case, such as `Method`.
+/// Some servers ignore case and would read it in place of the one checked here.
+fn has_miscased_mcp_keys(message: &serde_json::Value) -> bool {
+    let miscased = |value: Option<&serde_json::Value>, names: &[&str]| {
+        value
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|object| {
+                object.keys().any(|key| {
+                    // `ſ` is an `s` to parsers that ignore case.
+                    let folded = key.to_lowercase().replace('ſ', "s");
+                    !names.contains(&key.as_str()) && names.contains(&folded.as_str())
+                })
+            })
+    };
+    miscased(Some(message), &["jsonrpc", "id", "method", "params"])
+        || (message.get("method").and_then(serde_json::Value::as_str) == Some("tools/call")
+            && miscased(message.get("params"), &["name", "arguments"]))
 }
 
 fn is_authorized_mcp_inspection(headers: &HeaderMap, expected_token: &str) -> bool {
@@ -4654,6 +4713,7 @@ impl McpDenial {
             "invalid_json"
                 | "batch_request"
                 | "duplicate_key"
+                | "miscased_key"
                 | "missing_tool_name"
                 | "arguments_not_object"
         )
@@ -4666,13 +4726,8 @@ pub(super) fn authorize_mcp_request(
     host: Option<&str>,
     path: &str,
 ) -> std::result::Result<(), McpDenial> {
-    let endpoint_matches = |rule: &AgentMcpRule| {
-        rule.hosts
-            .iter()
-            .any(|allowed| host.is_some_and(|host| host_matches(allowed, host)))
-            && rule.paths.iter().any(|pattern| path_matches(pattern, path))
-    };
-    if !policy.mcp_rules.iter().any(endpoint_matches) {
+    let rules = matching_mcp_rules(policy, host, path);
+    if rules.is_empty() {
         return Ok(());
     }
     let value: serde_json::Value = serde_json::from_slice(body)
@@ -4689,6 +4744,12 @@ pub(super) fn authorize_mcp_request(
         return Err(McpDenial::new(
             "MCP request body repeats an object key",
             "duplicate_key",
+        ));
+    }
+    if has_miscased_mcp_keys(&value) {
+        return Err(McpDenial::new(
+            "MCP request body has a protocol key in the wrong case",
+            "miscased_key",
         ));
     }
     let Some(method) = value.get("method").and_then(serde_json::Value::as_str) else {
@@ -4725,13 +4786,11 @@ pub(super) fn authorize_mcp_request(
         )
     };
     let tool_matches = |rule: &AgentMcpRule| {
-        endpoint_matches(rule)
-            && rule
-                .tools
-                .iter()
-                .any(|candidate_tool| candidate_tool == "*" || candidate_tool == tool)
+        rule.tools
+            .iter()
+            .any(|candidate_tool| candidate_tool == "*" || candidate_tool == tool)
     };
-    if let Some(rule) = policy.mcp_rules.iter().find(|rule| {
+    if let Some(rule) = rules.iter().find(|rule| {
         rule.effect == AgentHttpRuleEffect::Deny
             && tool_matches(rule)
             && (arguments.is_none()
@@ -4761,8 +4820,7 @@ pub(super) fn authorize_mcp_request(
             format!("deny_condition_matched:{}", fields.join(",")),
         ));
     }
-    let allow_rules = policy
-        .mcp_rules
+    let allow_rules = rules
         .iter()
         .filter(|rule| rule.effect == AgentHttpRuleEffect::Allow && tool_matches(rule))
         .collect::<Vec<_>>();
@@ -4832,16 +4890,13 @@ pub(super) fn filter_mcp_tools_list_response(
     else {
         return Ok(Bytes::copy_from_slice(body));
     };
+    let rules = matching_mcp_rules(policy, host, path);
     tools.retain(|tool| {
         let Some(name) = tool.get("name").and_then(serde_json::Value::as_str) else {
             return false;
         };
-        let allowed = policy.mcp_rules.iter().any(|rule| {
+        let allowed = rules.iter().any(|rule| {
             rule.effect == AgentHttpRuleEffect::Allow
-                && host.is_some_and(|host| {
-                    rule.hosts.iter().any(|allowed| host_matches(allowed, host))
-                })
-                && rule.paths.iter().any(|pattern| path_matches(pattern, path))
                 && rule
                     .tools
                     .iter()
@@ -4849,13 +4904,9 @@ pub(super) fn filter_mcp_tools_list_response(
         });
         // A deny with argument conditions blocks only some calls, so the tool
         // stays listed.
-        let denied = policy.mcp_rules.iter().any(|rule| {
+        let denied = rules.iter().any(|rule| {
             rule.effect == AgentHttpRuleEffect::Deny
                 && !rule.has_conditions()
-                && host.is_some_and(|host| {
-                    rule.hosts.iter().any(|allowed| host_matches(allowed, host))
-                })
-                && rule.paths.iter().any(|pattern| path_matches(pattern, path))
                 && rule
                     .tools
                     .iter()

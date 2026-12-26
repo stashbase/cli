@@ -347,6 +347,10 @@ fn rule_matches(rule: &AgentHttpRule, host: &str, method: &str, path: &str) -> b
         let mut paths = as_written
             .into_iter()
             .chain(without_parameters)
+            // A server may also decode first and drop parameters after.
+            .chain([normalize_path_segments(&without_path_parameters(
+                &decode_fully(path).replace('\\', "/"),
+            ))])
             .map(|path| path.to_lowercase())
             .collect::<Vec<_>>();
         // `/admin/*` covers `/admin/`, whose trailing slash the readings drop.
@@ -362,8 +366,20 @@ fn rule_matches(rule: &AgentHttpRule, host: &str, method: &str, path: &str) -> b
             paths.iter().any(|path| path_matches(&pattern, path))
         });
     }
+    // `..;` is a folder name to some servers and `..` to others.
+    let hides_dot_segment = decode_fully(path).split(['/', '\\']).any(|segment| {
+        segment
+            .split_once(';')
+            .is_some_and(|(name, _)| matches!(name, "." | ".."))
+    });
+    let as_written = as_written.map(|path| without_empty_segments(&path));
+    let without_parameters = without_parameters.map(|path| without_empty_segments(&path));
     patterns.any(|pattern| {
-        as_written.iter().all(|path| path_matches(&pattern, path))
+        if pattern == "*" {
+            return true;
+        }
+        !hides_dot_segment
+            && as_written.iter().all(|path| path_matches(&pattern, path))
             // A pattern that names `;` parameters is meant for the path that has them.
             && (pattern.contains(';')
                 || without_parameters
@@ -389,6 +405,11 @@ fn path_readings(path: &str) -> [String; 2] {
         }
     }
     [decoded, format!("/{}", segments.join("/"))]
+}
+
+fn without_empty_segments(path: &str) -> String {
+    let segments = path.split('/').filter(|segment| !segment.is_empty());
+    format!("/{}", segments.collect::<Vec<_>>().join("/"))
 }
 
 fn without_path_parameters(path: &str) -> String {
