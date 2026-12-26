@@ -2455,6 +2455,25 @@ fn proxy_request(
                     ));
                 }
             };
+        // A server shared by many sites picks one by the name in the request,
+        // so that name has to be the destination the credential was allowed for.
+        if secret_name.is_some() && names_another_host(&request, host.as_deref()) {
+            state.record_audit_with_request(
+                &request_id,
+                "credential_host_mismatch",
+                host.as_deref(),
+                Some(request.method()),
+                secret_name.as_deref(),
+                Some(StatusCode::MISDIRECTED_REQUEST),
+                Some(started.elapsed()),
+            );
+            return Ok(proxy_error_response_with_id(
+                StatusCode::MISDIRECTED_REQUEST,
+                "proxy.credential_host_mismatch",
+                "Agent Proxy applies credentials only when the Host header names the destination. Remove the custom Host header.",
+                Some(&request_id),
+            ));
+        }
         // A credential sent over plain HTTP would cross the network readable
         // by anyone on the path. Loopback stays allowed for local servers.
         // Only credentials this proxy injects: in remote mode the Agent Proxy
@@ -5147,6 +5166,30 @@ fn request_host(request: &Request<Incoming>, connect_authority: Option<&str>) ->
                 .map(host_from_authority)
                 .map(str::to_owned)
         })
+}
+
+/// Whether the request itself (its Host header, or a full URL as its target)
+/// names a host other than `host`, the one it is sent to. Ports don't count:
+/// some clients leave them out.
+fn names_another_host<B>(request: &Request<B>, host: Option<&str>) -> bool {
+    let plain = |name: &str| {
+        name.trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    };
+    let host = host.map(plain);
+    let differs = |name: &str| Some(plain(name)) != host;
+    request.uri().host().is_some_and(differs)
+        || request
+            .headers()
+            .get_all(hyper::header::HOST)
+            .iter()
+            .any(|value| match value.to_str() {
+                Ok(value) => differs(host_from_authority(value.trim())),
+                Err(_) => true,
+            })
 }
 
 fn host_from_authority(authority: &str) -> &str {
@@ -8726,6 +8769,94 @@ mod tests {
         assert!(body.contains("proxy.response_not_inspectable"), "{body}");
         assert!(!body.contains("real-token-123"), "{body}");
         proxy.stop().await;
+    }
+
+    #[test]
+    fn a_request_may_name_only_its_destination() {
+        let names_another = |uri: &str, names: &[&str], host: &str| {
+            let mut request = Request::builder().uri(uri);
+            for name in names {
+                request = request.header(HOST, *name);
+            }
+            names_another_host(&request.body(()).unwrap(), Some(host))
+        };
+        for (uri, names, host) in [
+            ("/", &["api.github.com"][..], "api.github.com"),
+            ("/", &["API.GitHub.com.:443"], "api.github.com"),
+            ("/", &[], "api.github.com"),
+            ("/", &["[::1]:8080"], "::1"),
+            (
+                "http://api.github.com:80/",
+                &["api.github.com"],
+                "api.github.com",
+            ),
+        ] {
+            assert!(!names_another(uri, names, host), "{uri} {names:?}");
+        }
+        for (uri, names) in [
+            ("/", &["elsewhere.example"][..]),
+            ("/", &["api.github.com", "elsewhere.example"]),
+            ("/", &["api.github.com.elsewhere.example"]),
+            ("/", &[""]),
+            ("http://elsewhere.example/", &["api.github.com"]),
+        ] {
+            assert!(
+                names_another(uri, names, "api.github.com"),
+                "{uri} {names:?}"
+            );
+        }
+    }
+
+    /// Sends a request naming `host` to a local server through the proxy.
+    /// Returns the proxy's status and the Authorization the server received.
+    async fn send_naming_host(
+        host: Option<&str>,
+        authorization: &str,
+        upgrade: bool,
+    ) -> (StatusCode, Option<String>) {
+        let (address, mut received) = start_backend().await;
+        let proxy = Proxy::start(
+            HashMap::from([("GH_TOKEN".to_owned(), "real-token-123".to_owned())]),
+            ProxyPolicy::permissive(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut request = proxy_client(&proxy)
+            .get(format!("http://{address}/"))
+            .header(AUTHORIZATION, authorization);
+        if let Some(host) = host {
+            request = request.header(HOST, host);
+        }
+        if upgrade {
+            request = request
+                .header(hyper::header::CONNECTION, "upgrade")
+                .header(hyper::header::UPGRADE, "websocket");
+        }
+        let status = request.send().await.unwrap().status();
+        proxy.stop().await;
+        (status, received.try_recv().ok().flatten())
+    }
+
+    #[tokio::test]
+    async fn a_credential_is_not_sent_with_a_host_header_naming_another_site() {
+        let placeholder = "Bearer **STASHBASE_GH_TOKEN**";
+        for upgrade in [false, true] {
+            let (status, received) =
+                send_naming_host(Some("elsewhere.example"), placeholder, upgrade).await;
+            assert_eq!(received, None, "upgrade: {upgrade}");
+            assert_eq!(status, StatusCode::MISDIRECTED_REQUEST);
+        }
+        // The destination's own name works, with or without its port.
+        for host in [None, Some("127.0.0.1")] {
+            let (status, received) = send_naming_host(host, placeholder, false).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert_eq!(received.as_deref(), Some("Bearer real-token-123"));
+        }
+        // Without a credential the header is the agent's business.
+        let (status, received) = send_naming_host(Some("elsewhere.example"), "own", false).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(received.as_deref(), Some("own"));
     }
 
     #[tokio::test]
