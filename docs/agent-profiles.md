@@ -377,7 +377,7 @@ paths = ["/mcp"]
 [mcp_servers.linear]
 url = "https://mcp.linear.app/mcp"
 binding = "LINEAR_API_KEY"
-allow_tools = ["list_issues", "get_issue"]
+allow_tools = ["ListIssues", "ListTeams"]
 ```
 
 The HTTP rule controls credential injection at the endpoint. The MCP rule controls which tools the agent may call. Omit `allow_tools` or leave it empty to deny all tools by default. Use `allow_tools = ["*"]` to allow all tools (a matching `deny_tools` still takes precedence).

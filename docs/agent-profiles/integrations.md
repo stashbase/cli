@@ -25,7 +25,7 @@ paths = ["/mcp"]
 [mcp_servers.linear]
 url = "https://mcp.linear.app/mcp"
 binding = "LINEAR_API_KEY"
-allow_tools = ["list_issues", "get_issue", "save_issue"]
+allow_tools = ["ListIssues", "ListTeams", "CreateIssue"]
 ```
 
 Run:
@@ -106,7 +106,7 @@ paths = ["/mcp"]
 [mcp_servers.linear]
 url = "https://mcp.linear.app/mcp"
 binding = "LINEAR_API_KEY"
-allow_tools = ["list_issues", "get_issue", "save_issue"]
+allow_tools = ["ListIssues", "ListTeams", "CreateIssue"]
 ```
 
 The HTTP rule controls credential injection at the endpoint. The MCP server entry controls which tools are available. Both are required.
@@ -304,7 +304,7 @@ paths = ["/mcp"]
 [mcp_servers.linear]
 url = "https://mcp.linear.app/mcp"
 binding = "LINEAR_API_KEY"
-allow_tools = ["list_issues", "get_issue"]
+allow_tools = ["ListIssues", "ListTeams"]
 ```
 
 Run with `--remote`:

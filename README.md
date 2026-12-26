@@ -195,7 +195,7 @@ The agent gets a placeholder. The [Agent Proxy](docs/agent-proxy.md) swaps in th
 [mcp_servers.linear]
 url = "https://mcp.linear.app/mcp"
 binding = "LINEAR_API_KEY"
-allow_tools = ["list_issues", "get_issue"]
+allow_tools = ["ListIssues", "ListTeams"]
 
 [secrets.LINEAR_API_KEY]
 [[secrets.LINEAR_API_KEY.rules]]
