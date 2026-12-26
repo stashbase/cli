@@ -64,8 +64,8 @@ use crate::{
     handlers::agent::policy::{
         authorize_secret_request, could_allow_with_body, first_unlisted_field,
         first_unmet_condition, host_matches, normalize_secret_http_policy,
-        parse_json_with_unique_keys, read_request_body, secret_policy_needs_body, RequestBody,
-        SecretAuthorization, SecretAuthorizationDecision, SecretHttpPolicy,
+        parse_json_with_unique_keys, percent_decode, read_request_body, secret_policy_needs_body,
+        RequestBody, SecretAuthorization, SecretAuthorizationDecision, SecretHttpPolicy,
     },
     models::agent::{AgentHttpRuleEffect, AgentMcpRule, SandboxBackend},
     REQUEST_TIMEOUT_SECS,
@@ -2523,14 +2523,7 @@ fn proxy_request(
         let mcp_endpoint = mcp_endpoint_path(&state.policy, host.as_deref(), request.uri().path());
         // An upgraded connection is copied as is, past the tool rules. MCP over
         // HTTP has no use for one, and a server is free to ignore the offer.
-        if matching_mcp_rule(
-            &state.policy,
-            host.as_deref(),
-            request.method(),
-            &mcp_endpoint,
-        )
-        .is_some()
-        {
+        if matching_mcp_rule(&state.policy, host.as_deref(), &mcp_endpoint).is_some() {
             for name in ["upgrade", "connection", "http2-settings"] {
                 request.headers_mut().remove(name);
             }
@@ -2587,7 +2580,32 @@ fn proxy_request(
         request.headers_mut().remove(MCP_INSPECTION_HEADER);
         let mut headers = request.headers().clone();
         let mcp_path = request.uri().path().to_owned();
-        let mcp_rule = matching_mcp_rule(&state.policy, host.as_deref(), &method, &mcp_endpoint);
+        let mcp_rule = matching_mcp_rule(&state.policy, host.as_deref(), &mcp_endpoint);
+        // Only POST bodies go through the tool rules, so nothing else may carry one.
+        if mcp_rule.is_some()
+            && method != Method::POST
+            && (![Method::GET, Method::HEAD, Method::OPTIONS, Method::DELETE].contains(&method)
+                || !hyper::body::Body::is_end_stream(request.body()))
+        {
+            state.record_mcp_tool_with_request(
+                &request_id,
+                "mcp_tool_denied",
+                None,
+                host.as_deref(),
+                Some(&mcp_path),
+                Some(&method),
+                None,
+                Some(StatusCode::FORBIDDEN),
+                Some(started.elapsed()),
+                Some("mcp_method_denied"),
+            );
+            return Ok(proxy_error_response_with_id(
+                StatusCode::FORBIDDEN,
+                "proxy.mcp_tool_not_allowed",
+                "MCP messages must be sent to this endpoint with POST",
+                Some(&request_id),
+            ));
+        }
         let mut mcp_method = None;
         let mut mcp_tool_for_audit = None;
         // `Incoming` is converted into a data stream without collecting it. Reqwest
@@ -4354,51 +4372,68 @@ fn policy_allows_egress(policy: &ProxyPolicy, host: &str) -> bool {
 
 /// The path to check the MCP rules with. A server may treat `//mcp`, `/mcp/`,
 /// `/%6dcp` or `/x/../mcp` as `/mcp`, so a path that isn't configured as
-/// written is compared by what it can stand for, and the configured path is
-/// returned. A path that stands for no endpoint is returned unchanged.
+/// written is compared by what it can stand for: first with, then without its
+/// case. A configured endpoint wins over a wildcard, and a longer wildcard over
+/// a shorter one, so a broad rule never hides a narrower one. A path that
+/// stands for no endpoint is returned unchanged.
 fn mcp_endpoint_path(policy: &ProxyPolicy, host: Option<&str>, path: &str) -> String {
     let Some(host) = host else {
         return path.to_owned();
     };
-    let patterns = policy
+    let (wildcards, endpoints): (Vec<_>, Vec<_>) = policy
         .mcp_rules
         .iter()
         .filter(|rule| rule.hosts.iter().any(|allowed| host_matches(allowed, host)))
         .flat_map(|rule| &rule.paths)
         .map(|pattern| pattern.trim())
-        .collect::<Vec<_>>();
-    // Two endpoints may differ only in spelling: the exact one wins.
-    if patterns.iter().any(|pattern| path_matches(pattern, path)) {
-        return path.to_owned();
-    }
+        .partition(|pattern| pattern.ends_with('*'));
     let canonical = canonical_mcp_path(path);
-    let stands_for = |ignore_case: bool| {
-        let fold = |path: String| {
-            if ignore_case {
-                path.to_ascii_lowercase()
-            } else {
-                path
-            }
-        };
-        let path = fold(canonical.clone());
-        patterns
-            .iter()
-            .find(|pattern| match pattern.strip_suffix('*') {
-                // `/mcp/*` covers `/mcp/` as well, which is `/mcp` here.
-                Some(prefix) => {
-                    let mut folder = fold(canonical_mcp_path(prefix));
-                    if prefix.ends_with('/') && !folder.ends_with('/') {
-                        folder.push('/');
-                    }
-                    format!("{path}/").starts_with(&folder)
-                }
-                None => fold(canonical_mcp_path(pattern)) == path,
+    let endpoint = endpoints
+        .iter()
+        .find(|pattern| **pattern == path)
+        .or_else(|| {
+            endpoints
+                .iter()
+                .find(|pattern| canonical_mcp_path(pattern) == canonical)
+        })
+        .or_else(|| {
+            endpoints.iter().find(|pattern| {
+                canonical_mcp_path(pattern).to_lowercase() == canonical.to_lowercase()
             })
-            .map(|pattern| pattern.trim_end_matches('*').to_owned())
+        });
+    if let Some(endpoint) = endpoint {
+        return (*endpoint).to_owned();
+    }
+
+    let mut prefixes = wildcards
+        .iter()
+        .filter_map(|pattern| pattern.strip_suffix('*'))
+        .collect::<Vec<_>>();
+    prefixes.sort_by_key(|prefix| std::cmp::Reverse(prefix.len()));
+    let covers = |prefix: &str, ignore_case: bool| {
+        // `/mcp/*` covers `/mcp/` as well, which is `/mcp` here.
+        let mut folder = canonical_mcp_path(prefix);
+        if prefix.ends_with('/') && !folder.ends_with('/') {
+            folder.push('/');
+        }
+        let path = format!("{canonical}/");
+        if ignore_case {
+            path.to_lowercase().starts_with(&folder.to_lowercase())
+        } else {
+            path.starts_with(&folder)
+        }
     };
-    stands_for(false)
-        .or_else(|| stands_for(true))
-        .unwrap_or_else(|| path.to_owned())
+    let written = prefixes.iter().find(|prefix| path.starts_with(**prefix));
+    let stands_for = prefixes
+        .iter()
+        .find(|prefix| covers(prefix, false))
+        .or_else(|| prefixes.iter().find(|prefix| covers(prefix, true)));
+    match (written, stands_for) {
+        (written, Some(prefix)) if written.is_none_or(|written| written.len() < prefix.len()) => {
+            (*prefix).to_owned()
+        }
+        _ => path.to_owned(),
+    }
 }
 
 /// `path` decoded, without empty and dot segments or `;` parameters.
@@ -4417,34 +4452,15 @@ fn canonical_mcp_path(path: &str) -> String {
     format!("/{}", segments.join("/"))
 }
 
-fn percent_decode(path: &str) -> String {
-    let bytes = path.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        let value = (bytes[index] == b'%')
-            .then(|| bytes.get(index + 1..index + 3))
-            .flatten()
-            .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
-            .and_then(|digits| std::str::from_utf8(digits).ok())
-            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
-        decoded.push(value.unwrap_or(bytes[index]));
-        index += if value.is_some() { 3 } else { 1 };
-    }
-    String::from_utf8_lossy(&decoded).into_owned()
-}
-
 fn matching_mcp_rule<'a>(
     policy: &'a ProxyPolicy,
     host: Option<&str>,
-    method: &Method,
     path: &str,
 ) -> Option<&'a AgentMcpRule> {
     let host = host?;
     policy.mcp_rules.iter().find(|rule| {
         rule.hosts.iter().any(|allowed| host_matches(allowed, host))
             && rule.paths.iter().any(|pattern| path_matches(pattern, path))
-            && (method == Method::POST || method == Method::GET)
     })
 }
 
@@ -7857,6 +7873,21 @@ mod tests {
     /// Sends a tool call byte for byte through the proxy, to a server with
     /// tool rules on `/mcp`. Returns the status line and the path it reached.
     async fn raw_tool_call(target: &str, headers: &str, tool: &str) -> (String, Option<String>) {
+        raw_mcp_request(
+            "POST",
+            target,
+            headers,
+            &tools_call(tool, serde_json::json!({})),
+        )
+        .await
+    }
+
+    async fn raw_mcp_request(
+        method: &str,
+        target: &str,
+        headers: &str,
+        body: &str,
+    ) -> (String, Option<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (requests, mut received) = mpsc::unbounded_channel();
@@ -7882,9 +7913,8 @@ mod tests {
         let mut stream = TcpStream::connect(("127.0.0.1", url.port().unwrap()))
             .await
             .unwrap();
-        let body = tools_call(tool, serde_json::json!({}));
         let request = format!(
-            "POST http://{address}{target} HTTP/1.1\r\nHost: {address}\r\n{headers}\
+            "{method} http://{address}{target} HTTP/1.1\r\nHost: {address}\r\n{headers}\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
@@ -7948,6 +7978,44 @@ mod tests {
         let (status, reached) = raw_tool_call("/mcp", upgrade, "read").await;
         assert!(status.contains("200"), "{status}");
         assert_eq!(reached.as_deref(), Some("/mcp"));
+    }
+
+    #[tokio::test]
+    async fn mcp_endpoints_take_bodies_only_with_post() {
+        let call = tools_call("delete", serde_json::json!({}));
+        for method in ["PUT", "PATCH", "DELETE", "GET"] {
+            let (status, reached) = raw_mcp_request(method, "//mcp", "", &call).await;
+            assert!(status.contains("403"), "{method}: {status}");
+            assert_eq!(reached, None, "{method}");
+        }
+        for method in ["GET", "DELETE"] {
+            let (status, _) = raw_mcp_request(method, "/mcp", "", "").await;
+            assert!(status.contains("200"), "{method}: {status}");
+        }
+    }
+
+    #[test]
+    fn mcp_wildcards_do_not_hide_narrower_endpoints() {
+        let mut policy = mcp_test_policy();
+        policy.mcp_rules = vec![
+            endpoint_rule("/*", "any"),
+            endpoint_rule("/mcp", "exact"),
+            endpoint_rule("/team/*", "team"),
+        ];
+        for (path, tools) in [
+            ("//mcp", vec!["any", "exact"]),
+            ("//team/a", vec!["any", "team"]),
+            ("/other", vec!["any"]),
+        ] {
+            let endpoint = mcp_endpoint_path(&policy, Some("127.0.0.1"), path);
+            let matched = policy
+                .mcp_rules
+                .iter()
+                .filter(|rule| rule.paths.iter().any(|p| path_matches(p, &endpoint)))
+                .map(|rule| rule.tools[0].as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(matched, tools, "{path}");
+        }
     }
 
     #[test]

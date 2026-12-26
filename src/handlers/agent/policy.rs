@@ -323,19 +323,110 @@ pub fn normalize_request_path(path: &str) -> String {
     normalize_path_segments(path)
 }
 
+/// An allow rule must hold for every reading of the path. A deny rule applies
+/// when any reading matches, regardless of case.
 fn rule_matches(rule: &AgentHttpRule, host: &str, method: &str, path: &str) -> bool {
-    let path = normalize_request_path(path);
-    rule.hosts
+    if !rule
+        .hosts
         .iter()
         .any(|allowed| configured_host_matches(allowed, host))
-        && rule
+        || !rule
             .methods
             .iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(method))
-        && rule
-            .paths
-            .iter()
-            .any(|pattern| path_matches(pattern, &path))
+    {
+        return false;
+    }
+    let as_written = path_readings(path);
+    let without_parameters = path_readings(&without_path_parameters(path));
+    let mut patterns = rule.paths.iter().map(|pattern| match pattern.as_str() {
+        "*" => pattern.clone(),
+        pattern => decode_fully(pattern),
+    });
+    if rule.effect == AgentHttpRuleEffect::Deny {
+        let mut paths = as_written
+            .into_iter()
+            .chain(without_parameters)
+            .map(|path| path.to_lowercase())
+            .collect::<Vec<_>>();
+        // `/admin/*` covers `/admin/`, whose trailing slash the readings drop.
+        if path.ends_with('/') {
+            let folders = paths
+                .iter()
+                .map(|path| format!("{path}/"))
+                .collect::<Vec<_>>();
+            paths.extend(folders);
+        }
+        return patterns.any(|pattern| {
+            let pattern = pattern.to_lowercase();
+            paths.iter().any(|path| path_matches(&pattern, path))
+        });
+    }
+    patterns.any(|pattern| {
+        as_written.iter().all(|path| path_matches(&pattern, path))
+            // A pattern that names `;` parameters is meant for the path that has them.
+            && (pattern.contains(';')
+                || without_parameters
+                    .iter()
+                    .all(|path| path_matches(&pattern, path)))
+    })
+}
+
+/// What a server can take the forwarded path for. The path is sent as written,
+/// so a server may route on it after decoding separators or before.
+fn path_readings(path: &str) -> [String; 2] {
+    let decoded = normalize_path_segments(&decode_fully(path));
+    // Plain dot segments are resolved before sending. Each part then decodes on
+    // its own, so an encoded `..` or separator stays in place here.
+    let mut segments = Vec::new();
+    for segment in path.split(['/', '\\']) {
+        match segment.replace("%2e", ".").replace("%2E", ".").as_str() {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(decode_fully(segment)),
+        }
+    }
+    [decoded, format!("/{}", segments.join("/"))]
+}
+
+fn without_path_parameters(path: &str) -> String {
+    path.split('/')
+        .map(|segment| segment.split(';').next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Percent-decodes until nothing changes, up to four times.
+fn decode_fully(value: &str) -> String {
+    let mut decoded = value.to_owned();
+    for _ in 0..4 {
+        let next = percent_decode(&decoded);
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    decoded
+}
+
+/// Percent-decodes once. Malformed escapes are kept as written.
+pub(crate) fn percent_decode(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let value = (bytes[index] == b'%')
+            .then(|| bytes.get(index + 1..index + 3))
+            .flatten()
+            .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        decoded.push(value.unwrap_or(bytes[index]));
+        index += if value.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 fn normalize_path_segments(path: &str) -> String {
@@ -360,25 +451,22 @@ fn normalize_path_segments(path: &str) -> String {
 }
 
 fn path_matches(pattern: &str, path: &str) -> bool {
-    let mut remainder = path;
-    let mut first = true;
-    for part in pattern.split('*') {
-        if part.is_empty() {
-            continue;
-        }
-        if first {
-            if !remainder.starts_with(part) {
-                return false;
-            }
-            remainder = &remainder[part.len()..];
-            first = false;
-        } else if let Some(index) = remainder.find(part) {
-            remainder = &remainder[index + part.len()..];
-        } else {
+    let Some((prefix, rest)) = pattern.split_once('*') else {
+        return pattern == path;
+    };
+    let Some(mut remainder) = path.strip_prefix(prefix) else {
+        return false;
+    };
+    let mut parts = rest.split('*').collect::<Vec<_>>();
+    // The last part must end the path; those between match at their first place.
+    let suffix = parts.pop().unwrap_or_default();
+    for part in parts {
+        let Some(index) = remainder.find(part) else {
             return false;
-        }
+        };
+        remainder = &remainder[index + part.len()..];
     }
-    pattern.ends_with('*') || remainder.is_empty()
+    remainder.ends_with(suffix)
 }
 
 /// Returns the first field path whose condition does not hold against
@@ -897,6 +985,76 @@ mod tests {
         );
         assert_eq!(denied.detail.as_deref(), Some("rule 1: unlisted body.bcc"));
         assert_eq!(denied.reason.as_deref(), Some("unlisted_field:body.bcc"));
+    }
+
+    #[test]
+    fn credential_paths_hold_for_every_reading_a_server_may_use() {
+        let rule = |effect, path: &str| AgentHttpRule {
+            effect,
+            hosts: vec!["api.test".to_owned()],
+            methods: vec!["GET".to_owned()],
+            paths: vec![path.to_owned()],
+            body: Default::default(),
+            allow_fields: None,
+        };
+        let matches = |effect, pattern: &str, path: &str| {
+            super::rule_matches(&rule(effect, pattern), "api.test", "GET", path)
+        };
+        for path in [
+            "/admin/x",
+            "//admin/x",
+            "/admin%2Fx",
+            "/admin%5Cx",
+            "/%61dmin/x",
+            "/%2561dmin/x",
+            "/ADMIN/x",
+            "/admin;v=1/x",
+            "/admin/x%0a",
+            "/admin/",
+            "/repos/..%2fadmin/x",
+            "/admin/x/..%2f..%2frepos/x",
+        ] {
+            assert!(
+                matches(AgentHttpRuleEffect::Deny, "/admin/*", path),
+                "{path}"
+            );
+        }
+        assert!(!matches(
+            AgentHttpRuleEffect::Deny,
+            "/admin/*",
+            "/administrators"
+        ));
+        assert!(matches(
+            AgentHttpRuleEffect::Deny,
+            "/repos/*/secrets",
+            "/repos/a/secrets/b/secrets"
+        ));
+        for path in [
+            "/repos/a",
+            "//repos/a",
+            "/repos/group%2Fname",
+            "/repos/a;v=1",
+        ] {
+            assert!(
+                matches(AgentHttpRuleEffect::Allow, "/repos/*", path),
+                "{path}"
+            );
+        }
+        for path in [
+            "/admin/x",
+            "/REPOS/a",
+            "/repos/..%2fadmin/x",
+            "/repos/..;/admin/x",
+            "/admin/..%2frepos/x",
+            "/admin/x/..%2f..%2frepos/x",
+            "/admin/%252e%252e/repos/x",
+        ] {
+            assert!(
+                !matches(AgentHttpRuleEffect::Allow, "/repos/*", path),
+                "{path}"
+            );
+        }
+        assert!(!matches(AgentHttpRuleEffect::Allow, "/a/*/a", "/a/a"));
     }
 
     #[test]
