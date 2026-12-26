@@ -275,6 +275,8 @@ egress_hosts = ["*"]
 deny_hosts = ["api.stashbase.dev"]
 ```
 
+An allowed hostname can't be used to reach your own machine: if it resolves to a loopback, link-local or cloud metadata address, the proxy refuses the request (`address_denied` in the audit log) unless the profile allows that address too. For a local service behind a custom name, list both: `egress_hosts = ["myapp.test", "127.0.0.1"]`. Profiles with `"*"` already allow every address. An IP address in `deny_hosts` is also blocked when a hostname resolves to it. Private network addresses aren't restricted, and with `--remote` the check covers only the connections made from your machine.
+
 ### Credentials your tools hold themselves
 
 The proxy recognizes a credential only by its Stashbase placeholder. Any other credential a tool uses is forwarded like a request without one: wherever `egress_hosts` allows the host (everywhere with `"*"`), with no secret rules and no secret named in the audit log. Where such credentials come from:
