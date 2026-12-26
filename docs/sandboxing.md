@@ -34,7 +34,9 @@ Glob and `re:` regex entries (see [Agent Profiles](agent-profiles.md#filesystem-
 
 The agent inherits your shell's environment, except `STASHBASE_API_KEY`, the source names of the profile's secret bindings and proxy variables (the sandbox sets its own). A token you exported (`GITHUB_TOKEN`, `OPENAI_API_KEY`) reaches the agent as a real value. `agent run` warns about credential-looking variables and `agent validate` lists them (see [Agent Profiles](agent-profiles.md#inherited-shell-variables)).
 
-On Linux, a sandboxed run also keeps the folders above a denied path in place: the agent can't rename or delete them ("Device or resource busy"), since the rule would no longer match in the next run. Moving a file between top-level folders (`/tmp` to `/home`) is a copy there, as between separate filesystems. The run creates an empty `.stashbase/agents` folder in the working directory when there is none, so the agent can't add a profile for its next run.
+On Linux, a native run also keeps the folders above a denied path in place: the agent can't rename or delete them ("Device or resource busy"), since the rule would no longer match in the next run. Moving a file between top-level folders (`/tmp` to `/home`) is a copy there, as between separate filesystems. The run creates an empty `.stashbase/agents` folder in the working directory when there is none, so the agent can't add a profile for its next run.
+
+The Docker backend keeps those folders in place too, on every platform, and creates the `.stashbase/agents` folder as well. Moving files in and out of them works as usual. The container has a second, read-only mount of the working directory under `/run/stashbase-pins` for this; denied paths are hidden there as well.
 
 Existing file descriptors and data already in process memory remain unrestricted.
 

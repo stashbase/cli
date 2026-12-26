@@ -1,3 +1,4 @@
+mod docker_pins;
 pub mod docker_sandbox;
 pub mod entry;
 pub mod extra_paths;

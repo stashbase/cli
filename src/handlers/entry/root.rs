@@ -279,7 +279,7 @@ fn agent_config_protected_paths(
 }
 
 /// Creates the folders of `agent_config_protected_paths` that are missing.
-/// bubblewrap can only protect a path that exists, so without this an agent
+/// bubblewrap and Docker can only protect a path that exists, so without this an agent
 /// could create the folder and a profile in it for its next run. The empty
 /// folders stay: removing one could lift the protection of another run that
 /// is still going. Where creating one fails, the agent can't create it either.
@@ -1384,13 +1384,20 @@ pub async fn handle_cli(args: Cli) -> Exit {
                     let config_dir = crate::config::config::get_config_path()
                         .ok()
                         .and_then(|path| path.parent().map(Path::to_path_buf));
-                    if cfg!(target_os = "linux")
-                        && policy.backend == crate::models::agent::SandboxBackend::Native
-                    {
-                        create_agent_config_folders(
-                            config_dir.as_deref(),
-                            &std::env::current_dir()?,
-                        );
+                    match policy.backend {
+                        // The container never sees the config directory.
+                        crate::models::agent::SandboxBackend::Docker => {
+                            create_agent_config_folders(None, &std::env::current_dir()?);
+                        }
+                        crate::models::agent::SandboxBackend::Native
+                            if cfg!(target_os = "linux") =>
+                        {
+                            create_agent_config_folders(
+                                config_dir.as_deref(),
+                                &std::env::current_dir()?,
+                            );
+                        }
+                        crate::models::agent::SandboxBackend::Native => {}
                     }
                     policy.denied_write_paths.extend(agent_config_protected_paths(
                         config_dir.as_deref(),
