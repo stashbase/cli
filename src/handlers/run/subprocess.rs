@@ -1385,7 +1385,9 @@ fn bubblewrap_command(
         "--chdir".to_owned(),
         current_dir.to_string_lossy().into_owned(),
     ];
+    let mut protected = Vec::new();
     let read_paths = super::fs_rules::expand_policy_entries(denied_read_paths, current_dir, None)?;
+    protected.extend(read_paths.iter().cloned());
     for path in &read_paths {
         if PathBuf::from(path).is_dir() {
             args.extend(["--tmpfs".to_owned(), path.clone()]);
@@ -1419,8 +1421,18 @@ fn bubblewrap_command(
             }
             continue;
         }
+        protected.push(path.clone());
         args.extend(["--ro-bind".to_owned(), path.clone(), path]);
     }
+    // Right after `--bind / /`, under every other mount.
+    let root_bind = args
+        .windows(3)
+        .position(|window| window == ["--bind", "/", "/"])
+        .expect("the root is always bound");
+    args.splice(
+        root_bind + 3..root_bind + 3,
+        super::folder_pins::pin_folder_args(protected.iter().map(String::as_str)),
+    );
     if let Some((socket, proxy)) = network {
         // Only loopback inside; the bridge carries the proxy's address across (see net_bridge).
         // A PID namespace of its own too: sharing the host's, the agent could reach processes
@@ -2531,6 +2543,68 @@ mod tests {
             ])
         }));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Renaming a folder above a denied path must not lift the rule or make
+    /// room for a replacement, enforced for real by bubblewrap.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bubblewrap_keeps_folders_above_denied_paths_in_place() {
+        if super::bubblewrap_enforcement_error().is_some() {
+            eprintln!("skipping: bubblewrap can't start here");
+            return;
+        }
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("stashbase-bwrap-rename-{}", uuid::Uuid::new_v4()));
+        for dir in ["a/secret", "repo/.stashbase/agents", "other"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("a/secret/key"), "TOPSECRET").unwrap();
+        let profile = root.join("repo/.stashbase/agents/coding.toml");
+        std::fs::write(&profile, "original").unwrap();
+        std::fs::write(root.join("other/file"), "x").unwrap();
+
+        let (program, args) = super::bubblewrap_command(
+            "sh",
+            &["a/secret".to_owned()],
+            &["repo/.stashbase/agents".to_owned()],
+            &root,
+            None,
+        )
+        .unwrap();
+        let run = |script: &str| {
+            std::process::Command::new(&program)
+                .args(&args)
+                .args(["-c", script])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+        };
+
+        let allowed = run(
+            "mv other/file a/file && ln a/file repo/.stashbase/file && mv a/file other/ \
+             && mv other renamed && rm -r renamed",
+        );
+        assert!(
+            allowed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&allowed.stderr)
+        );
+        for script in [
+            "mv a moved",
+            "mv a/secret moved",
+            "mv repo moved",
+            "mv repo/.stashbase moved",
+            "rm -rf repo/.stashbase",
+            "cat a/secret/key",
+        ] {
+            assert!(!run(script).status.success(), "{script}");
+        }
+        assert!(root.join("a/secret/key").is_file());
+        assert_eq!(std::fs::read_to_string(&profile).unwrap(), "original");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]
