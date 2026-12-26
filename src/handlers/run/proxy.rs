@@ -552,6 +552,8 @@ impl ProxyAuditLog {
     }
 }
 
+const RESPONSE_NOT_INSPECTABLE: &str = "The response to a request carrying a credential used a content encoding the Agent Proxy can't inspect";
+
 /// Where a redaction in a response is recorded.
 struct RedactionAudit {
     audit_log: Option<ProxyAuditLog>,
@@ -578,20 +580,42 @@ impl RedactionAudit {
     }
 }
 
-type ResponseStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+type ResponseStream<E = reqwest::Error> = Pin<Box<dyn Stream<Item = Result<Bytes, E>> + Send>>;
+
+/// Replaces real credential values in header values. Returns whether any was.
+fn redact_headers(redactor: &super::redact::Redactor, headers: &mut HeaderMap) -> bool {
+    let mut redacted = false;
+    for value in headers.values_mut() {
+        if let Some(clean) = redactor.redact(value.as_bytes()) {
+            if let Ok(clean) = HeaderValue::from_bytes(&clean) {
+                *value = clean;
+                redacted = true;
+            }
+        }
+    }
+    redacted
+}
+
+/// Whether a response body is encoded, so that a credential in it can't be seen.
+fn body_is_encoded(headers: &HeaderMap) -> bool {
+    headers
+        .get(hyper::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| !value.trim().eq_ignore_ascii_case("identity"))
+}
 
 /// `inner` with real credential values replaced by their placeholders. The
 /// redaction is recorded once, when the body ends.
-fn redact_stream(
-    inner: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+fn redact_stream<E: Send + 'static>(
+    inner: impl Stream<Item = Result<Bytes, E>> + Send + 'static,
     redactor: Option<Arc<super::redact::Redactor>>,
     audit: RedactionAudit,
-) -> ResponseStream {
+) -> ResponseStream<E> {
     let Some(redactor) = redactor else {
         return Box::pin(inner);
     };
     let state = (
-        Box::pin(inner) as ResponseStream,
+        Box::pin(inner) as ResponseStream<E>,
         super::redact::StreamRedactor::new(redactor),
         audit,
         false,
@@ -2819,10 +2843,7 @@ fn proxy_request(
                 let mut headers = upstream.headers().clone();
                 // A body still encoded here (an encoding the client can't
                 // decode) can't be scanned for a reflected credential.
-                let encoded = headers
-                    .get(hyper::header::CONTENT_ENCODING)
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|value| !value.trim().eq_ignore_ascii_case("identity"));
+                let encoded = body_is_encoded(&headers);
                 if redactor.is_some() && encoded && secret_name.is_some() {
                     state.record_audit_with_request(
                         &request_id,
@@ -2836,7 +2857,7 @@ fn proxy_request(
                     return Ok(proxy_error_response_with_id(
                         StatusCode::BAD_GATEWAY,
                         "proxy.response_not_inspectable",
-                        "The response to a request carrying a credential used a content encoding the Agent Proxy can't inspect",
+                        RESPONSE_NOT_INSPECTABLE,
                         Some(&request_id),
                     ));
                 }
@@ -2850,16 +2871,7 @@ fn proxy_request(
                     request_id: request_id.clone(),
                 };
                 if let Some(redactor) = &redactor {
-                    let mut redacted_headers = false;
-                    for value in headers.values_mut() {
-                        if let Some(clean) = redactor.redact(value.as_bytes()) {
-                            if let Ok(clean) = HeaderValue::from_bytes(&clean) {
-                                *value = clean;
-                                redacted_headers = true;
-                            }
-                        }
-                    }
-                    if redacted_headers {
+                    if redact_headers(redactor, &mut headers) {
                         redaction_audit.record();
                     }
                     // Replacing a value changes the body's length.
@@ -3874,6 +3886,13 @@ where
 {
     // `Proxy-Connection` is meaningful only between a client and its proxy.
     request.headers_mut().remove("proxy-connection");
+    let method = request.method().clone();
+    let redactor = state.redactor.clone();
+    // Nothing is decoded here, so a response that may repeat the credential
+    // has to come unencoded to be read.
+    if redactor.is_some() && secret_name.is_some() {
+        request.headers_mut().remove(hyper::header::ACCEPT_ENCODING);
+    }
     let client_upgrade = hyper::upgrade::on(&mut request);
     let (mut sender, connection) = match client_http1::handshake(TokioIo::new(stream)).await {
         Ok(connection) => connection,
@@ -3903,8 +3922,44 @@ where
         }
     };
     let status = upstream.status();
-    let headers = upstream.headers().clone();
+    let mut headers = upstream.headers().clone();
+    let redaction_audit = RedactionAudit {
+        audit_log: state.audit_log.clone(),
+        host: host.clone(),
+        method,
+        secret_name: secret_name.clone(),
+        status,
+        request_id: new_local_request_id(),
+    };
+    if let Some(redactor) = &redactor {
+        if redact_headers(redactor, &mut headers) {
+            redaction_audit.record();
+        }
+    }
     if status != StatusCode::SWITCHING_PROTOCOLS {
+        // The server answered the request instead of switching protocols, so
+        // this is an ordinary response.
+        let encoded = body_is_encoded(&headers);
+        if redactor.is_some() && encoded && secret_name.is_some() {
+            state.record_audit(
+                "credential_response_unreadable",
+                host.as_deref(),
+                None,
+                secret_name.as_deref(),
+                Some(StatusCode::BAD_GATEWAY),
+                Some(started.elapsed()),
+            );
+            return Ok(proxy_error_response(
+                StatusCode::BAD_GATEWAY,
+                "proxy.response_not_inspectable",
+                RESPONSE_NOT_INSPECTABLE,
+            ));
+        }
+        let redactor = redactor.filter(|_| !encoded);
+        if redactor.is_some() {
+            // Replacing a value changes the body's length.
+            headers.remove(hyper::header::CONTENT_LENGTH);
+        }
         state.record_audit(
             "upgrade_rejected",
             host.as_deref(),
@@ -3913,7 +3968,12 @@ where
             Some(status),
             Some(started.elapsed()),
         );
-        let body = StreamBody::new(upstream.into_body().into_data_stream().map(|chunk| {
+        let body = redact_stream(
+            upstream.into_body().into_data_stream(),
+            redactor,
+            redaction_audit,
+        );
+        let body = StreamBody::new(body.map(|chunk| {
             chunk
                 .map(Frame::data)
                 .map_err(|error| -> BoxError { Box::new(error) })
@@ -8380,6 +8440,45 @@ mod tests {
             "{accept_encoding}"
         );
         proxy.stop().await;
+    }
+
+    #[tokio::test]
+    async fn redacts_a_credential_reflected_to_a_request_offering_an_upgrade() {
+        for (encoding, status) in [
+            (None, StatusCode::OK),
+            (Some("x-custom"), StatusCode::BAD_GATEWAY),
+        ] {
+            let (address, accept_encoding) = start_echo_backend(encoding).await;
+            let proxy = Proxy::start(
+                HashMap::from([("GH_TOKEN".to_owned(), "real-token-123".to_owned())]),
+                ProxyPolicy::permissive(),
+                None,
+            )
+            .await
+            .unwrap();
+
+            let response = proxy_client(&proxy)
+                .get(format!("http://{address}/headers"))
+                .header(AUTHORIZATION, "Bearer **STASHBASE_GH_TOKEN**")
+                .header(hyper::header::ACCEPT_ENCODING, "x-agent-only")
+                .header(hyper::header::CONNECTION, "upgrade")
+                .header(hyper::header::UPGRADE, "websocket")
+                .send()
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), status);
+            let headers = format!("{:?}", response.headers());
+            assert!(!headers.contains("real-token-123"), "{headers}");
+            let body = response.text().await.unwrap();
+            assert!(!body.contains("real-token-123"), "{body}");
+            if status == StatusCode::OK {
+                assert!(headers.contains("**STASHBASE_GH_TOKEN**"), "{headers}");
+                assert!(body.contains("Bearer **STASHBASE_GH_TOKEN**"), "{body}");
+            }
+            assert_eq!(accept_encoding.await.unwrap(), None);
+            proxy.stop().await;
+        }
     }
 
     #[tokio::test]
