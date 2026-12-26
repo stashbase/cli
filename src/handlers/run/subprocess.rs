@@ -878,7 +878,7 @@ fn sandbox_command_with_filesystem_policy(
                 )
                 .unwrap_or_default();
             format!(
-                "(deny network-inbound)\n            (deny network-outbound){inbound_rule}\n            (allow network-outbound (remote ip \"localhost:{proxy_port}\"))"
+                "(deny network-inbound)\n            (deny network-outbound){inbound_rule}\n            (allow network-outbound (remote ip \"localhost:{proxy_port}\"))\n            {LAUNCH_RULES}"
             )
         } else {
             String::new()
@@ -955,6 +955,13 @@ fn sandbox_command_with_filesystem_policy(
         anyhow::bail!("--sandbox is currently supported on macOS and systemd-based Linux")
     }
 }
+
+/// Ways to have macOS run something for the agent. It would run outside the
+/// sandbox, with neither the network nor the filesystem rules: opening an app,
+/// file or URL (`open`), controlling another app (Apple Events, `osascript`)
+/// and submitting a launchd job.
+#[cfg(target_os = "macos")]
+const LAUNCH_RULES: &str = "(deny lsopen appleevent-send job-creation)";
 
 #[cfg(target_os = "macos")]
 fn codex_workspace_rules(
@@ -2058,6 +2065,76 @@ mod tests {
         assert!(!denied.success());
     }
 
+    /// An app opened from the sandbox would run without it, enforced for real
+    /// by Seatbelt with a tiny app that only writes a file.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sandbox_cannot_open_apps() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command, time::Duration};
+
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("stashbase-open-{}", uuid::Uuid::new_v4()));
+        let app = |name: &str| {
+            let contents = root.join(format!("{name}.app/Contents"));
+            fs::create_dir_all(contents.join("MacOS")).unwrap();
+            let program = contents.join("MacOS/run");
+            let marker = root.join(format!("{name}.ran"));
+            fs::write(
+                &program,
+                format!("#!/bin/sh\necho ran > '{}'\n", marker.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(
+                contents.join("Info.plist"),
+                format!(
+                    "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\
+                     <key>CFBundleExecutable</key><string>run</string>\
+                     <key>CFBundleIdentifier</key><string>dev.stashbase.test.{name}</string>\
+                     <key>CFBundlePackageType</key><string>APPL</string>\
+                     <key>LSUIElement</key><true/></dict></plist>"
+                ),
+            )
+            .unwrap();
+            (root.join(format!("{name}.app")), marker)
+        };
+        let appears = |marker: &std::path::Path| {
+            (0..50).any(|_| {
+                std::thread::sleep(Duration::from_millis(100));
+                marker.exists()
+            })
+        };
+        let (plain, plain_ran) = app("plain");
+        let (boxed, boxed_ran) = app("boxed");
+
+        let env_vars = HashMap::from([(
+            "HTTPS_PROXY".to_owned(),
+            "http://127.0.0.1:12345".to_owned(),
+        )]);
+        let (program, args) = sandbox_command("/usr/bin/open", true, false, &env_vars).unwrap();
+        let sandboxed = Command::new(program)
+            .args(args)
+            .arg("-g")
+            .arg(&boxed)
+            .output()
+            .unwrap();
+        // `open` itself must be what failed, not the sandbox around it.
+        let stderr = String::from_utf8_lossy(&sandboxed.stderr);
+        assert!(!stderr.contains("sandbox-exec:"), "{stderr}");
+        assert!(!sandboxed.status.success(), "{stderr}");
+
+        // Without a login session nothing can be opened, sandboxed or not.
+        let _ = Command::new("/usr/bin/open").arg("-g").arg(&plain).output();
+        if appears(&plain_ran) {
+            assert!(!boxed_ran.exists(), "the app ran outside the sandbox");
+        } else {
+            eprintln!("note: `open` doesn't work here without the sandbox either");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_sandbox_allows_inbound_only_when_profile_opted_in() {
@@ -2068,6 +2145,9 @@ mod tests {
         let (_, denied) = sandbox_command("/usr/bin/true", true, false, &env_vars).unwrap();
         let (_, allowed) = sandbox_command("/usr/bin/true", true, true, &env_vars).unwrap();
 
+        for args in [&denied, &allowed] {
+            assert!(args[1].contains("(deny lsopen appleevent-send job-creation)"));
+        }
         assert!(!denied[1].contains("(allow network-bind"));
         assert!(allowed[1].contains("(allow network-inbound (local ip \"localhost:*\"))"));
         assert!(allowed[1].contains("(allow network-outbound (remote ip \"localhost:*\"))"));

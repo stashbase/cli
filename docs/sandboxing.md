@@ -40,6 +40,8 @@ The Docker backend keeps those folders in place too, on every platform, and crea
 
 On macOS, denied files and the folders above them can't be renamed or deleted during a run, since moving them would lift the rule. This means the agent can't delete a file listed in `deny_read` either.
 
+On macOS, a sandboxed agent can't have the system run something for it, since that would run outside the sandbox: `open` (apps, files and URLs), Apple Events (`osascript` controlling another app) and submitting `launchd` jobs all fail. When a tool wants to open your browser, for example to log in, copy the URL it prints and open it yourself. For Codex, use `codex login --device-auth`: its normal login needs a local callback server, which the sandbox refuses unless the profile sets `allow_network_listeners = true`.
+
 Existing file descriptors and data already in process memory remain unrestricted.
 
 Network egress goes through the loopback credential proxy and `egress_hosts`/`deny_hosts`, and the native backend also enforces it at the network layer, so a process that ignores `HTTPS_PROXY`/`HTTP_PROXY` and opens a raw connection (`curl --noproxy '*'`) can't get past the proxy:
