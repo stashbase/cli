@@ -71,6 +71,7 @@ use crate::{
     REQUEST_TIMEOUT_SECS,
 };
 
+use super::address_guard::{AddressDenied, AddressGuard};
 use super::routing::{RemoteMode, RemoteRouting};
 #[cfg(test)]
 use crate::models::agent::AgentHttpRule;
@@ -1274,6 +1275,8 @@ struct ProxyState {
     /// Replaces real credential values the upstream echoes back in a
     /// response. `None` when no value is held locally (remote sessions).
     redactor: Option<Arc<super::redact::Redactor>>,
+    /// Opens the proxy's direct connections, checking what a name resolves to.
+    address_guard: AddressGuard,
 }
 
 impl ProxyState {
@@ -1611,9 +1614,12 @@ impl Proxy {
             None
         };
         let revocation_path = Arc::new(RwLock::new(None));
+        let address_guard = AddressGuard::new(policy.clone(), revocation_path.clone());
+        client_builder = client_builder.dns_resolver(address_guard.clone());
         let mcp_broker = Arc::new(RwLock::new(None));
         let redactor = super::redact::Redactor::new(placeholders.iter()).map(Arc::new);
         let state = ProxyState {
+            address_guard,
             redactor,
             secrets: Arc::new(placeholders),
             policy,
@@ -2185,9 +2191,19 @@ fn proxy_request(
                 }
                 let target =
                     split_authority(&authority, true).unwrap_or_else(|| (authority.clone(), 443));
-                match TcpStream::connect((target.0.as_str(), target.1)).await {
+                match state.address_guard.connect(&target.0, target.1).await {
                     Ok(stream) => Some(stream),
                     Err(error) => {
+                        if let Some(denied) = AddressDenied::find(&error) {
+                            return Ok(state.address_denied_response(
+                                denied,
+                                &new_local_request_id(),
+                                Some(host_from_authority(&authority)),
+                                &Method::CONNECT,
+                                None,
+                                started,
+                            ));
+                        }
                         debug!("direct CONNECT to {authority} failed: {error:#}");
                         state.record_audit(
                             "connect_failed",
@@ -2981,6 +2997,16 @@ fn proxy_request(
                 Ok(response)
             }
             Err(error) => {
+                if let Some(denied) = AddressDenied::find(&error) {
+                    return Ok(state.address_denied_response(
+                        denied,
+                        &request_id,
+                        host.as_deref(),
+                        &method,
+                        secret_name.as_deref(),
+                        started,
+                    ));
+                }
                 debug!(
                     "proxy could not forward request to destination: {}",
                     host.as_deref().unwrap_or("unknown")
@@ -3807,9 +3833,19 @@ async fn forward_upgrade(
             ));
         }
     };
-    let stream = match TcpStream::connect(format!("{hostname}:{port}")).await {
+    let stream = match state.address_guard.connect(&hostname, port).await {
         Ok(stream) => stream,
-        Err(_) => {
+        Err(error) => {
+            if let Some(denied) = AddressDenied::find(&error) {
+                return Ok(state.address_denied_response(
+                    denied,
+                    &new_local_request_id(),
+                    host.as_deref(),
+                    request.method(),
+                    secret_name.as_deref(),
+                    started,
+                ));
+            }
             return Ok(upgrade_error_response(
                 &state,
                 host.as_deref(),
@@ -4220,6 +4256,35 @@ impl ProxyState {
                 || self.host_allowed_mid_run(host))
     }
 
+    /// The 403 for an allowed host that resolves to an address it may not
+    /// lead to (see `address_guard`), recorded as `address_denied`.
+    fn address_denied_response(
+        &self,
+        denied: &AddressDenied,
+        request_id: &str,
+        host: Option<&str>,
+        method: &Method,
+        secret_name: Option<&str>,
+        started: Instant,
+    ) -> Response<ProxyBody> {
+        debug!("{denied}");
+        self.record_audit_with_request(
+            request_id,
+            "address_denied",
+            host,
+            Some(method),
+            secret_name,
+            Some(StatusCode::FORBIDDEN),
+            Some(started.elapsed()),
+        );
+        self.policy_denial_response(
+            "proxy.address_not_allowed",
+            &denied.to_string(),
+            request_id,
+            host,
+        )
+    }
+
     fn policy_denial_response(
         &self,
         code: &str,
@@ -4314,7 +4379,7 @@ impl ProxyState {
     }
 }
 
-fn policy_allows_connect(policy: &ProxyPolicy, host: &str) -> bool {
+pub(super) fn policy_allows_connect(policy: &ProxyPolicy, host: &str) -> bool {
     policy
         .secret_policies
         .values()
@@ -4666,7 +4731,7 @@ fn fingerprint_conditions(
     serde_json::to_string(&(conditions, allow_fields)).unwrap_or_default()
 }
 
-fn policy_denies_host(policy: &ProxyPolicy, host: &str) -> bool {
+pub(super) fn policy_denies_host(policy: &ProxyPolicy, host: &str) -> bool {
     is_reserved_internal_host(host)
         || policy
             .denied_hosts
@@ -8137,6 +8202,10 @@ mod tests {
             stdio_mcp_servers: Default::default(),
         };
         let state = ProxyState {
+            address_guard: AddressGuard::new(
+                ProxyPolicy::permissive(),
+                Arc::new(RwLock::new(None)),
+            ),
             redactor: None,
             secrets: Arc::new(HashMap::new()),
             policy,
@@ -8192,6 +8261,10 @@ mod tests {
             stdio_mcp_servers: Default::default(),
         };
         let state = ProxyState {
+            address_guard: AddressGuard::new(
+                ProxyPolicy::permissive(),
+                Arc::new(RwLock::new(None)),
+            ),
             redactor: None,
             secrets: Arc::new(HashMap::new()),
             policy,
@@ -8647,6 +8720,59 @@ mod tests {
         assert!(status.contains("200"), "{status}");
         // Bytes reach the destination untouched: no TLS is terminated here,
         // so clients see the real certificate.
+        stream.write_all(b"ping").await.unwrap();
+        let mut echoed = [0; 4];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
+        proxy.stop().await;
+    }
+
+    /// Allows a name that resolves to loopback, but not loopback itself.
+    fn loopback_name_policy() -> ProxyPolicy {
+        let mut policy = ProxyPolicy::permissive();
+        policy.egress_hosts_configured = true;
+        policy.allowed_egress_hosts = HashSet::from(["app.loopback.test".to_owned()]);
+        policy
+    }
+
+    #[tokio::test]
+    async fn an_allowed_name_resolving_to_loopback_is_refused() {
+        let backend = echo_server().await;
+        let proxy = Proxy::start(HashMap::new(), loopback_name_policy(), None)
+            .await
+            .unwrap();
+        let target = format!("app.loopback.test:{}", backend.port());
+
+        let (_, status) = raw_connect(&proxy, &target).await;
+        assert!(status.contains("403"), "{status}");
+
+        let client = proxy_client(&proxy);
+        let url = format!("http://{target}/");
+        for request in [
+            client.get(&url),
+            client
+                .get(&url)
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket"),
+        ] {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body = response.text().await.unwrap();
+            assert!(body.contains("proxy.address_not_allowed"), "{body}");
+        }
+        proxy.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_name_resolving_to_loopback_works_when_the_address_is_allowed() {
+        let backend = echo_server().await;
+        let mut policy = loopback_name_policy();
+        policy.allowed_egress_hosts.insert("127.0.0.1".to_owned());
+        let proxy = Proxy::start(HashMap::new(), policy, None).await.unwrap();
+
+        let target = format!("app.loopback.test:{}", backend.port());
+        let (mut stream, status) = raw_connect(&proxy, &target).await;
+        assert!(status.contains("200"), "{status}");
         stream.write_all(b"ping").await.unwrap();
         let mut echoed = [0; 4];
         stream.read_exact(&mut echoed).await.unwrap();
