@@ -515,6 +515,18 @@ impl AgentSecretsProfile {
             .any(|(name, binding)| binding.source(name).vault.is_some())
     }
 
+    /// The bindings that read `NAME` rather than `vault/NAME`, sorted by name.
+    fn bindings_without_vault(&self) -> Vec<(&str, &AgentBindingProfile)> {
+        let mut bindings = self
+            .bindings
+            .iter()
+            .filter(|(name, binding)| binding.source(name).vault.is_none())
+            .map(|(name, binding)| (name.as_str(), binding))
+            .collect::<Vec<_>>();
+        bindings.sort_by_key(|(name, _)| *name);
+        bindings
+    }
+
     /// The project and environment a remote session is limited to. A session that reads several
     /// vaults has none, and every binding carries its full path instead.
     pub fn session_scope(&self) -> (Option<String>, Option<String>) {
@@ -640,6 +652,35 @@ pub struct AgentBindingProfile {
 }
 
 impl AgentProfile {
+    /// Why this profile's secrets can't be loaded, if they can't. A root `vault` or `file` is only
+    /// needed by bindings that don't name a vault in `from`. Egress-only profiles are not covered.
+    pub fn secret_source_error(&self) -> Option<String> {
+        let secrets = &self.secrets;
+        if secrets.project.is_some() != secrets.environment.is_some() {
+            return Some("Set 'vault' in [secrets].".to_owned());
+        }
+        if secrets.bindings.is_empty() {
+            return self
+                .file
+                .is_some()
+                .then(|| "Personal credentials cannot use 'file'.".to_owned());
+        }
+        if self.file.is_some() || secrets.project.is_some() {
+            return None;
+        }
+        let missing = secrets.bindings_without_vault();
+        let (name, binding) = missing.first()?;
+        let names = missing
+            .iter()
+            .map(|(name, _)| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "No vault is set for {names}. Set 'vault' in [secrets], use a path such as from = \"my-vault/{}\", or set 'file'.",
+            binding.source(name).name
+        ))
+    }
+
     /// The secret a binding reads, with the profile's own vault left out, so `NAME` and
     /// `own-vault/NAME` compare equal. They stay apart when the profile has a file, because only
     /// `NAME` can come from it.
@@ -724,6 +765,41 @@ pub enum AgentHttpRuleEffect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_root_source_is_needed_only_by_bindings_without_a_vault() {
+        let error = |toml: &str| {
+            toml::from_str::<AgentProfile>(toml)
+                .unwrap()
+                .secret_source_error()
+        };
+        let paths = "[secrets.A]\nfrom = \"one/A\"\n[secrets.B]\nfrom = \"two/B\"\n";
+        let mixed = "[secrets.A]\nfrom = \"one/A\"\n[secrets.C]\n[secrets.B]\nfrom = \"KEY\"\n";
+
+        assert_eq!(error(paths), None);
+        let message = error(mixed).unwrap();
+        assert!(message.contains("'B', 'C'"), "{message}");
+        assert!(message.contains("my-vault/KEY"), "{message}");
+        assert!(!message.contains("'A'"), "{message}");
+
+        for root in ["file = \".env\"\n", "[secrets]\nvault = \"main\"\n"] {
+            assert_eq!(error(&format!("{root}{mixed}")), None);
+            assert_eq!(error(&format!("{root}{paths}")), None);
+        }
+        assert!(error(&format!("[secrets]\nproject = \"p\"\n{paths}")).is_some());
+    }
+
+    #[test]
+    fn a_session_without_a_root_vault_sends_full_paths() {
+        let profile: AgentProfile = toml::from_str("[secrets.A]\nfrom = \"one/KEY\"\n").unwrap();
+        assert_eq!(profile.secrets.session_scope(), (None, None));
+        assert_eq!(
+            profile
+                .secrets
+                .session_path("A", &profile.secrets.bindings["A"]),
+            Some(format!("one/{VAULT_ENVIRONMENT}/KEY"))
+        );
+    }
 
     #[test]
     fn mcp_servers_parse_as_http_or_stdio() {
