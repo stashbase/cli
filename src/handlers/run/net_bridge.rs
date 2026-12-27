@@ -17,7 +17,9 @@
 //! refuses `socket(AF_UNIX, ..)` (and `io_uring_setup`, whose socket operations seccomp can't
 //! see), like Seatbelt's Unix-socket rules on macOS. `socketpair` stays allowed for ordinary
 //! IPC. The filter has no opt-out, `allow_network_listeners` included: seccomp can't tell one
-//! socket path from another, and any opening would include docker.sock.
+//! socket path from another, and any opening would include docker.sock. VM sockets (`AF_VSOCK`)
+//! are refused too: a network namespace doesn't cover them, and in a virtual machine they reach
+//! the host.
 
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -146,8 +148,8 @@ const AUDIT_ARCH: u32 = 0xC000_003E;
 #[cfg(target_arch = "aarch64")]
 const AUDIT_ARCH: u32 = 0xC000_00B7;
 
-/// The agent's seccomp filter: `socket(AF_UNIX, ..)` and `io_uring_setup` fail with EACCES,
-/// and so does every syscall made through another ABI (i386 `socketcall`, x32), which would
+/// The agent's seccomp filter: `socket` with `AF_UNIX` or `AF_VSOCK` and `io_uring_setup` fail
+/// with EACCES, and so does every syscall made through another ABI (i386 `socketcall`, x32), which would
 /// otherwise slip past the syscall numbers checked here.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn unix_socket_filter() -> Vec<libc::sock_filter> {
@@ -161,15 +163,16 @@ fn unix_socket_filter() -> Vec<libc::sock_filter> {
     let deny = SECCOMP_RET_ERRNO | libc::EACCES as u32;
     vec![
         /* 0 */ stmt(BPF_LD_W_ABS, DATA_ARCH),
-        /* 1 */ jump(BPF_JEQ_K, AUDIT_ARCH, 0, 7), // foreign ABI: 9
+        /* 1 */ jump(BPF_JEQ_K, AUDIT_ARCH, 0, 8), // foreign ABI: 10
         /* 2 */ stmt(BPF_LD_W_ABS, DATA_NR),
-        /* 3 */ jump(BPF_JGE_K, 0x4000_0000, 5, 0), // x32 syscall numbers: 9
-        /* 4 */ jump(BPF_JEQ_K, libc::SYS_io_uring_setup as u32, 4, 0), // 9
-        /* 5 */ jump(BPF_JEQ_K, libc::SYS_socket as u32, 0, 2), // other syscalls: 8
+        /* 3 */ jump(BPF_JGE_K, 0x4000_0000, 6, 0), // x32 syscall numbers: 10
+        /* 4 */ jump(BPF_JEQ_K, libc::SYS_io_uring_setup as u32, 5, 0), // 10
+        /* 5 */ jump(BPF_JEQ_K, libc::SYS_socket as u32, 0, 3), // other syscalls: 9
         /* 6 */ stmt(BPF_LD_W_ABS, DATA_ARG0),
-        /* 7 */ jump(BPF_JEQ_K, libc::AF_UNIX as u32, 1, 0), // 9, else 8
-        /* 8 */ stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
-        /* 9 */ stmt(BPF_RET_K, deny),
+        /* 7 */ jump(BPF_JEQ_K, libc::AF_UNIX as u32, 2, 0), // 10
+        /* 8 */ jump(BPF_JEQ_K, libc::AF_VSOCK as u32, 1, 0), // 10, else 9
+        /* 9 */ stmt(BPF_RET_K, SECCOMP_RET_ALLOW),
+        /* 10 */ stmt(BPF_RET_K, deny),
     ]
 }
 
@@ -254,11 +257,11 @@ pub(crate) fn run_bridge() -> ! {
 
 #[cfg(test)]
 mod tests {
-    /// Under the filter a child can't create a Unix socket or an io_uring, but keeps TCP
+    /// Under the filter a child can't create a Unix or VM socket or an io_uring, but keeps TCP
     /// sockets and `socketpair`. Checked in a forked child, since a filter can't be removed.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
-    fn filter_refuses_unix_sockets_and_io_uring_only() {
+    fn filter_refuses_unix_and_vm_sockets_and_io_uring_only() {
         let filter = super::unix_socket_filter();
         // SAFETY: the child only makes raw syscalls and then `_exit`s.
         let pid = unsafe { libc::fork() };
@@ -270,6 +273,10 @@ mod tests {
                 };
                 if super::install_filter(&filter).is_err() {
                     libc::_exit(10);
+                }
+                // Checked at once: without VM support this fails with another errno anyway.
+                if !refused(libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0).into()) {
+                    libc::_exit(15);
                 }
                 let unix = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) as libc::c_long;
                 let uring = libc::syscall(libc::SYS_io_uring_setup, 1, std::ptr::null_mut::<u8>());
@@ -297,7 +304,7 @@ mod tests {
         let code = libc::WEXITSTATUS(status);
         assert_eq!(
             code, 0,
-            "10: no filter, 11: unix allowed, 12: io_uring allowed, 13: tcp refused, 14: socketpair refused"
+            "10: no filter, 11: unix allowed, 12: io_uring allowed, 13: tcp refused, 14: socketpair refused, 15: VM socket allowed"
         );
     }
 
