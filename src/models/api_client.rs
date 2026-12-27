@@ -50,6 +50,8 @@ pub enum ApiPath {
         path: String,
     },
     DependenciesCheck,
+    /// The secrets of one local agent run, from any number of vaults
+    AgentSecretsResolve,
     Workspace {
         path: Option<String>,
     },
@@ -112,6 +114,7 @@ impl fmt::Display for ApiPath {
             },
             ApiPath::Scan { path } => write!(f, "v2/scan/{}", path),
             ApiPath::DependenciesCheck => write!(f, "v1/dependencies/check"),
+            ApiPath::AgentSecretsResolve => write!(f, "v1/agent/secrets/resolve"),
             ApiPath::Workspace { path } => match path {
                 Some(p) => {
                     write!(f, "v1/workspace/{}", p)
