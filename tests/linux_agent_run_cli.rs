@@ -142,3 +142,31 @@ fn ordinary_file_operations_still_work() {
     assert!(repo.dir.join("c").is_file());
     assert!(repo.dir.join("from-tmp").is_file());
 }
+
+/// Codex runs each command in a bubblewrap sandbox of its own, so the run's sandbox has to let
+/// one start inside it, with its write limits intact.
+#[test]
+fn an_agent_can_start_its_own_sandbox() {
+    let Some(repo) = Repo::new() else { return };
+    // Some systems (an AppArmor profile for bwrap, say) refuse this without Stashbase too.
+    let nested = Command::new("bwrap")
+        .args(["--unshare-user", "--bind", "/", "/", "--"])
+        .args(["bwrap", "--unshare-user", "--ro-bind", "/", "/", "true"])
+        .output();
+    if !nested.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipping: bubblewrap can't run inside bubblewrap here");
+        return;
+    }
+
+    let output = repo.run(
+        "bwrap --unshare-user --unshare-pid --ro-bind / / --bind \"$PWD\" \"$PWD\" --dev /dev \
+         sh -c 'echo a > inside; echo b > ../outside; echo finished'",
+    );
+    assert!(
+        printed(&output).contains("finished"),
+        "{}",
+        printed(&output)
+    );
+    assert!(repo.dir.join("inside").is_file());
+    assert!(!repo.dir.join("../outside").exists());
+}
