@@ -190,7 +190,7 @@ fn connection_decision(
     }
 }
 
-fn host_listed(hosts: Option<&[String]>, host: &str) -> bool {
+pub(super) fn host_listed(hosts: Option<&[String]>, host: &str) -> bool {
     hosts.is_some_and(|hosts| {
         hosts
             .iter()
@@ -208,7 +208,9 @@ fn binding_policy(secret: &crate::models::agent::AgentBindingProfile) -> SecretH
 
 /// Every destination the profile can reach, independent of the evaluated
 /// request: `egress_hosts` alone does not list credential destinations.
-fn reachable_hosts(profile: &crate::models::agent::AgentProfile) -> ExplainReachableHosts {
+pub(super) fn reachable_hosts(
+    profile: &crate::models::agent::AgentProfile,
+) -> ExplainReachableHosts {
     let mut credentials = profile
         .secrets
         .bindings
@@ -315,18 +317,18 @@ enum ConnectionDecision {
 }
 
 #[derive(Serialize)]
-struct ExplainReachableHosts {
+pub(super) struct ExplainReachableHosts {
     /// Reachable by any request.
-    egress: Vec<String>,
+    pub(super) egress: Vec<String>,
     /// Reachable only by requests carrying that credential.
-    credentials: Vec<ExplainCredentialHosts>,
-    denied: Vec<String>,
+    pub(super) credentials: Vec<ExplainCredentialHosts>,
+    pub(super) denied: Vec<String>,
 }
 
 #[derive(Serialize)]
-struct ExplainCredentialHosts {
+pub(super) struct ExplainCredentialHosts {
     name: String,
-    hosts: Vec<String>,
+    pub(super) hosts: Vec<String>,
 }
 
 #[derive(Serialize)]

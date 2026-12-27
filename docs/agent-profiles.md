@@ -47,7 +47,7 @@ The wizard starts closed: the agent reaches only its model provider and the host
 
 The list of files to hide always has `~/.ssh`, `~/.aws` and `.env`, plus the local secrets file you chose and any credential files `stashbase agent check` finds.
 
-### See What an Agent Can Read
+### See What an Agent Can Read and Where It Can Send It
 
 ```bash
 stashbase agent check                     # without a sandbox
@@ -55,9 +55,9 @@ stashbase agent check --profile coding    # what this profile still leaves reada
 stashbase agent check --summary           # totals only, safe to share
 ```
 
-Run it in a project to see which credentials a coding agent started there without a sandbox could read: `.env` files, credential files in your home directory (SSH, AWS, npm, GitHub CLI and similar) and secrets in shell variables. It prints names and counts, never values, needs no account, and sends nothing. Add `--json` for scripts. If you have no profile yet, it offers to create one that blocks the files.
+Run it in a project to see which credentials a coding agent started there without a sandbox could read: `.env` files, credential files in your home directory (SSH, AWS, npm, GitHub CLI and similar) and secrets in shell variables. It also says where the agent could send them: without a sandbox, any host your machine can reach. It prints names and counts, never values, needs no account, and sends nothing. Add `--json` for scripts. If you have no profile yet, it offers to create one that blocks the files.
 
-With `--profile` it applies the profile's `deny_read` rules the way its sandbox would, also looks in the profile's `extra_paths`, and lists what is left. It checks known places only, not the whole disk or your system keychain, and runs on macOS and Linux.
+With `--profile` it applies the profile's `deny_read` rules the way its sandbox would, also looks in the profile's `extra_paths`, and lists what is left, together with the hosts the profile lets the agent send data to. Hosts opened only by a secret's rules are listed separately. An allowed host can still receive a leak, for example a gist created through `api.github.com`, so keep the list short. It checks known places only, not the whole disk or your system keychain, and runs on macOS and Linux.
 
 ### Starter Template
 

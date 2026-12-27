@@ -17,7 +17,7 @@ pub enum AgentSubcommand {
     Hooks(AgentHooksCommand),
     /// Create an agent profile interactively, or a safe starter template with a name
     Init(AgentInitCommand),
-    /// Show which credentials a coding agent started here could read
+    /// Show which credentials a coding agent started here could read, and where it could send them
     Check(AgentCheckCommand),
     /// Run an agent through the Stashbase Agent Proxy
     Run(AgentRunCommand),
