@@ -341,9 +341,17 @@ async fn post_patch_put<T: serde::Serialize>(
                 Ok(response)
             }
         } else {
-            let response = RequestApiOptionResponse::Ok(OptionResponseOk { status, text: None });
+            // A proxy can drop the length of a response that does have a body
+            let text = res
+                .text()
+                .await
+                .map_err(|_| OutputError::failed_to_read_response_body())?;
+            let text = (!text.is_empty()).then_some(text);
 
-            Ok(response)
+            Ok(RequestApiOptionResponse::Ok(OptionResponseOk {
+                status,
+                text,
+            }))
         }
     } else {
         if status == 503 {
