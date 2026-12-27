@@ -19,6 +19,11 @@ use crate::{
 const READ_METHODS: &[&str] = &["GET", "HEAD"];
 const WRITE_METHODS: &[&str] = &["POST", "PUT", "PATCH", "DELETE"];
 const PROTECTED_READ: &[&str] = &["~/.ssh", "~/.aws", ".env"];
+/// Why a Docker profile lists files Docker never shows the agent.
+const DOCKER_HOME_FILES_NOTE: &str = "\
+# The ~/ entries only matter without Docker (`--docker-sandbox false`):
+# Docker doesn't mount your home folder.
+";
 const DOCS_URL: &str = "https://stashbase.dev/docs/agent-profiles";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,7 +224,14 @@ pub fn render_profile(answers: &WizardAnswers) -> Result<String> {
         root.insert("secrets".into(), Value::Table(secrets));
     }
 
-    let body = toml::to_string(&root).context("Could not serialize the agent profile.")?;
+    let mut body = toml::to_string(&root).context("Could not serialize the agent profile.")?;
+    if answers.docker && answers.deny_read.iter().any(|file| file.starts_with("~/")) {
+        body = body.replacen(
+            "\n[filesystem]\n",
+            &format!("\n[filesystem]\n{DOCKER_HOME_FILES_NOTE}"),
+            1,
+        );
+    }
     let profile: AgentProfile =
         toml::from_str(&body).context("Generated agent profile did not parse.")?;
     ensure_profile_is_valid(&profile)?;
@@ -837,6 +849,18 @@ mod tests {
             crate::models::agent::SandboxBackend::Native
         );
         assert_eq!(profile.secrets.vault.as_deref(), Some("app-dev"));
+    }
+
+    #[test]
+    fn docker_profiles_explain_the_home_files() {
+        let mut a = answers(CredentialSource::None);
+        assert!(!render_profile(&a).unwrap().contains(DOCKER_HOME_FILES_NOTE));
+        a.docker = true;
+        let toml = render_profile(&a).unwrap();
+        assert!(toml.contains(&format!("[filesystem]\n{DOCKER_HOME_FILES_NOTE}deny_read")));
+        assert_eq!(parse(&toml).filesystem.deny_read, PROTECTED_READ);
+        a.deny_read = vec![".env".into()];
+        assert!(!render_profile(&a).unwrap().contains(DOCKER_HOME_FILES_NOTE));
     }
 
     #[test]
