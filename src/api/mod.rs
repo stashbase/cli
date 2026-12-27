@@ -1,3 +1,4 @@
+pub mod agent_secrets;
 pub mod auth;
 pub mod client;
 pub mod dependencies;

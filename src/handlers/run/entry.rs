@@ -20,7 +20,6 @@ use crate::{
             InputValidationError, LoadEnvironmentInputValidationError, RunInputValidationError,
             SecretsInputValidationError,
         },
-        vaults::VAULT_ENVIRONMENT,
     },
     telemetry::event::{classify_output_error, ErrorKind},
     utils::{
@@ -1414,6 +1413,59 @@ pub async fn handle_load_env_run(args: HandleRunArgs) -> anyhow::Result<()> {
         return Err(ReportedFailure::new(ErrorKind::Auth));
     }
 
+    // An agent run reads its own vault and any others in one request.
+    if let (false, Some(vault)) = (secret_bindings.is_empty(), api_project.as_deref()) {
+        let mut sources = remote_only
+            .iter()
+            .map(|name| (format!("{vault}/{name}"), name.clone()))
+            .collect::<HashMap<_, _>>();
+        sources.extend(
+            other_vault_references(&secret_bindings)
+                .map(|reference| (reference.to_owned(), reference.to_owned())),
+        );
+
+        let mut secrets =
+            match fetch_agent_secrets(sources, api_key.clone(), local_session.as_ref()).await {
+                Ok(secrets) => secrets,
+                Err(err) => {
+                    let kind = classify_output_error(&err);
+                    let formatted_err = err.format_error_output(json_format)?;
+                    if let Some(mut spinner) = spinner {
+                        spinner.stop_with_message(&formatted_err);
+                    } else {
+                        eprintln!("{formatted_err}");
+                    }
+                    return Err(ReportedFailure::new(kind));
+                }
+            };
+        let mut local_secrets = local_overrides.unwrap_or_default();
+        for secret in &mut local_secrets {
+            secret.value = format_env_variable_value(secret.value.to_string());
+        }
+        secrets.extend(local_secrets);
+
+        return handle_run(
+            &mut spinner,
+            command,
+            proxy,
+            proxy_port,
+            proxy_policy,
+            trust_proxy_ca,
+            sandbox,
+            audit_log,
+            &secret_bindings,
+            print_secrets,
+            secrets,
+            is_from_file,
+            silent,
+            json_format,
+            hooks,
+            Some(api_key),
+            local_session,
+        )
+        .await;
+    }
+
     let res = secrets::pull(
         api_key.clone(),
         api_project,
@@ -1706,9 +1758,19 @@ async fn handle_run(
     hook_api_key: Option<String>,
     local_session: Option<crate::handlers::agent::sessions::LocalAgentSessionGuard>,
 ) -> anyhow::Result<()> {
-    secrets.extend(
-        fetch_from_other_vaults(secret_bindings, hook_api_key.as_deref(), json_format).await?,
-    );
+    let missing = other_vault_references(secret_bindings)
+        .filter(|reference| !secrets.iter().any(|secret| secret.name == *reference))
+        .map(|reference| (reference.to_owned(), reference.to_owned()))
+        .collect::<HashMap<_, _>>();
+    if !missing.is_empty() {
+        let Some(api_key) = hook_api_key.clone().filter(|key| !key.is_empty()) else {
+            bail!(InputValidationError::MissingApiKey.format_error_output(json_format)?);
+        };
+        match fetch_agent_secrets(missing, api_key, local_session.as_ref()).await {
+            Ok(fetched) => secrets.extend(fetched),
+            Err(error) => bail!(error.format_error_output(json_format)?),
+        }
+    }
     apply_secret_bindings(&mut secrets, secret_bindings);
     let secrets_hash_map = if secret_bindings.is_empty() {
         env::expand_and_inject_env(&mut secrets)
@@ -2384,64 +2446,39 @@ fn source_env_names(bindings: &HashMap<String, String>) -> Vec<String> {
         .collect()
 }
 
-/// Fetches the bindings that read `vault/NAME`. The results keep that reference as their name, so
-/// the same secret name in two vaults stays apart until `apply_secret_bindings` renames them.
-async fn fetch_from_other_vaults(
-    bindings: &HashMap<String, String>,
-    api_key: Option<&str>,
-    json_format: bool,
-) -> anyhow::Result<Vec<SecretWithoutComment>> {
-    let mut names_by_vault = std::collections::BTreeMap::<&str, Vec<String>>::new();
-    for reference in bindings.keys() {
-        let source = SecretSource::parse(reference);
-        if let Some(vault) = source.vault {
-            let names = names_by_vault.entry(vault).or_default();
-            names.push(source.name.to_owned());
-        }
-    }
-    if names_by_vault.is_empty() {
-        return Ok(Vec::new());
-    }
-    let Some(api_key) = api_key.filter(|key| !key.is_empty()) else {
-        bail!(InputValidationError::MissingApiKey.format_error_output(json_format)?);
-    };
+/// The bindings that read `vault/NAME`, from another vault than the profile's own.
+fn other_vault_references(bindings: &HashMap<String, String>) -> impl Iterator<Item = &str> {
+    bindings
+        .keys()
+        .map(String::as_str)
+        .filter(|reference| SecretSource::parse(reference).vault.is_some())
+}
 
-    let mut fetched = Vec::new();
-    for (vault, names) in names_by_vault {
-        let response = secrets::pull(
-            api_key.to_owned(),
-            Some(vault.to_owned()),
-            Some(VAULT_ENVIRONMENT.to_owned()),
-            names.clone(),
-            Vec::new(),
-            false,
-            false,
-        )
-        .await;
-        let data = match response {
-            Ok(GetRequestApiResponse::Ok(data)) => data,
-            Ok(GetRequestApiResponse::Err(error)) | Err(error) => bail!(
-                "Could not read vault '{vault}'.\n{}",
-                error.format_error_output(json_format)?
-            ),
-        };
-        let mut secrets = serde_json::from_str::<Vec<SecretWithoutComment>>(&data.text)
-            .context("Could not read the secrets response.")?;
-        secrets.retain(|secret| names.contains(&secret.name));
-        let missing = names
-            .iter()
-            .filter(|name| !secrets.iter().any(|secret| &secret.name == *name))
-            .map(|name| format!("{vault}/{name}"))
-            .collect::<Vec<_>>();
-        if !missing.is_empty() {
-            bail!("Secrets not found: {}", missing.join(", "));
-        }
-        fetched.extend(secrets.into_iter().map(|secret| SecretWithoutComment {
-            name: format!("{vault}/{}", secret.name),
-            value: format_env_variable_value(secret.value),
-        }));
-    }
-    Ok(fetched)
+/// Fetches an agent run's secrets in one request. `sources` maps each `vault/NAME` to the binding
+/// source it is for, which the results keep as their name until `apply_secret_bindings` renames
+/// them. That way the same secret name in two vaults stays apart.
+async fn fetch_agent_secrets(
+    sources: HashMap<String, String>,
+    api_key: String,
+    session: Option<&crate::handlers::agent::sessions::LocalAgentSessionGuard>,
+) -> Result<Vec<SecretWithoutComment>, OutputError> {
+    let mut references = sources.keys().cloned().collect::<Vec<_>>();
+    references.sort();
+    let session_id = session
+        .map(|session| session.session_id())
+        .unwrap_or_default();
+
+    let resolved = crate::api::agent_secrets::resolve(api_key, session_id, &references).await?;
+
+    Ok(resolved
+        .into_iter()
+        .filter_map(|secret| {
+            Some(SecretWithoutComment {
+                name: sources.get(&secret.source)?.clone(),
+                value: format_env_variable_value(secret.value),
+            })
+        })
+        .collect())
 }
 
 fn apply_secret_bindings(
