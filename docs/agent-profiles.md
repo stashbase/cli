@@ -24,23 +24,28 @@ $ stashbase agent init
 ? Host this secret is for (e.g. api.github.com) › api.github.com
 ? Also allow writes (POST/PUT/PATCH/DELETE)? › no
 ? Another secret name (empty to finish) ›
-The agent can reach only: api.anthropic.com, platform.claude.com, api.github.com. Everything else is blocked.
-? Other hosts to allow (comma-separated, empty for none) ›
-? Sandbox › Native (built-in OS sandbox)
-Untick a file a tool needs, e.g. ~/.npmrc for private packages. Unless you untick everything, the agent can't write to .git either.
-? Files to hide from the agent › ~/.ssh, ~/.aws, .env, ~/.npmrc, apps/api/.env.local
-? Save the profile › In this repository (.stashbase/agents)
-? Profile name › claude
-? Save this profile? › yes
+
+Recommended settings
+  Credentials: Stashbase vault my-app-development
+    GITHUB_TOKEN -> api.github.com (read-only)
+  Network:     api.anthropic.com, platform.claude.com, api.github.com
+  Files:       ~/.ssh, ~/.aws, .env, ~/.npmrc, apps/api/.env.local hidden; .git read-only
+  Sandbox:     native
+  Saved to:    ./.stashbase/agents/claude.toml
+
+Other hosts are blocked. Add them later with `stashbase agent allow`.
+? Use these settings? › Yes
 Created agent profile: ./.stashbase/agents/claude.toml
 
 Start the agent:
   stashbase agent run --profile claude -- claude
 ```
 
+"Yes, with Docker" saves the same settings for the [Docker backend](sandboxing.md#docker-backend), the stronger sandbox; it's offered for the agents in the default image. [Cloud sandboxes](cloud-sandboxes.md) always use the native sandbox, so the choice isn't shown inside one, and a Docker profile needs `--docker-sandbox=false` with `--cloud`. Choose "Customize" to allow other hosts, change which files are hidden, or pick the profile's name and location. For an agent that isn't in the list, the wizard asks these questions right away, because it doesn't know which hosts the agent needs.
+
 The wizard starts closed: the agent reaches only its model provider and the hosts you name, each secret is sent read-only to one host, and no MCP servers or hooks are enabled. Press Esc to cancel; nothing is written until you confirm, and an existing profile is never replaced without asking. The result is an ordinary TOML profile that passes `stashbase agent validate`, so you can edit it afterwards to add path rules, MCP servers or hooks. Local files and no-credential profiles work without a Stashbase account.
 
-The list of files to hide always has `~/.ssh`, `~/.aws` and `.env`, plus any credential files `stashbase agent check` finds.
+The list of files to hide always has `~/.ssh`, `~/.aws` and `.env`, plus the local secrets file you chose and any credential files `stashbase agent check` finds.
 
 ### See What an Agent Can Read
 
