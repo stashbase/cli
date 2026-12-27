@@ -125,6 +125,21 @@ pub struct WizardAnswers {
 }
 
 impl WizardAnswers {
+    /// The defaults of every question after the credentials one.
+    fn recommended(
+        agent: CodingAgent,
+        credentials: CredentialSource,
+        deny_read: Vec<String>,
+    ) -> Self {
+        Self {
+            agent,
+            credentials,
+            extra_hosts: Vec::new(),
+            deny_read,
+            docker: false,
+        }
+    }
+
     /// The blocked home files, which the agent has no reason to change
     /// either, and the repository's git data.
     fn deny_write(&self) -> Vec<String> {
@@ -372,14 +387,52 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
         other => other,
     };
 
-    // 3. Network.
-    let mut partial = WizardAnswers {
-        agent: agent.clone(),
-        credentials,
-        extra_hosts: Vec::new(),
-        deny_read: Vec::new(),
-        docker: false,
-    };
+    // 3. Offer the defaults of the remaining questions in one step.
+    let files = files_to_hide(&targets.found, &credentials);
+    let mut partial = WizardAnswers::recommended(agent.clone(), credentials, files.clone());
+    if offers_recommended(&agent) {
+        let default_name = agent.command();
+        let path = (targets.resolve)(default_name, targets.preset_global)?;
+        println!("\nRecommended settings");
+        print_settings(&partial);
+        println!(
+            "  Saved to:    {}\n",
+            (targets.display)(&path, targets.preset_global)
+        );
+        println!("Other hosts are blocked. Add them later with `stashbase agent allow`.");
+        let choices = recommended_choices(offers_docker(&agent));
+        let labels: Vec<&str> = choices.iter().map(|(label, _)| *label).collect();
+        let Some(choice) = select(&theme, "Use these settings?", &labels, 0)? else {
+            return Ok(None);
+        };
+        match choices[choice].1 {
+            RecommendedChoice::Accept { docker } => {
+                partial.docker = docker;
+                let contents = render_profile(&partial)?;
+                let Some((profile, path, overwrite)) = choose_target(
+                    &theme,
+                    &targets,
+                    targets.preset_global,
+                    default_name,
+                    Some(default_name),
+                )?
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some(WizardOutcome {
+                    profile,
+                    path,
+                    global: targets.preset_global,
+                    contents,
+                    agent_command: agent.command().to_string(),
+                    overwrite,
+                }));
+            }
+            RecommendedChoice::Customize => {}
+        }
+    }
+
+    // 4. Network.
     let allowed = partial.egress_hosts();
     println!(
         "The agent can reach only: {}. Everything else is blocked.",
@@ -402,7 +455,7 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
         .map(str::to_string)
         .collect();
 
-    // 4. Runtime. A Stashbase cloud sandbox is already its own VM: Docker
+    // 5. Runtime. A Stashbase cloud sandbox is already its own VM: Docker
     // inside it would isolate nothing more, so the native sandbox is used
     // without asking (it still enforces the file blocks below).
     if crate::handlers::sandboxes::in_cloud_sandbox() {
@@ -430,17 +483,8 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
         partial.docker = backend == 1;
     }
 
-    // 5. Files. The same paths are written either way, so the profile stays
+    // 6. Files. The same paths are written either way, so the profile stays
     // protected if a run switches it to native with `--docker-sandbox=false`.
-    let mut files = PROTECTED_READ
-        .iter()
-        .map(|entry| entry.to_string())
-        .collect::<Vec<_>>();
-    for entry in targets.found {
-        if !files.contains(&entry) {
-            files.push(entry);
-        }
-    }
     if partial.docker {
         println!("Your home folder isn't mounted in Docker; blocking ~/ files covers native runs.");
     }
@@ -462,7 +506,7 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
         .map(|index| files[index].clone())
         .collect();
 
-    // 6. Name and location, without silently replacing an existing profile.
+    // 7. Name and location, without silently replacing an existing profile.
     let global = if targets.preset_global {
         true
     } else {
@@ -479,37 +523,13 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
             None => return Ok(None),
         }
     };
-    let mut default_name = agent.command().to_string();
-    let (profile, path, overwrite) = loop {
-        let name = text(&theme, "Profile name", Some(&default_name), false)?;
-        if let Err(error) = (targets.validate_name)(&name) {
-            println!("{error}");
-            continue;
-        }
-        let path = (targets.resolve)(&name, global)?;
-        if !path.exists() {
-            break (name, path, false);
-        }
-        if targets.force {
-            break (name, path, true);
-        }
-        let shown = (targets.display)(&path, global);
-        match select(
-            &theme,
-            &format!("{shown} already exists"),
-            &["Choose a different name", "Overwrite it", "Cancel"],
-            0,
-        )? {
-            Some(0) => default_name = format!("{name}-2"),
-            Some(1) if confirm(&theme, &format!("Replace {shown}?"), false)? == Some(true) => {
-                break (name, path, true)
-            }
-            Some(1) => {}
-            _ => return Ok(None),
-        }
+    let Some((profile, path, overwrite)) =
+        choose_target(&theme, &targets, global, agent.command(), None)?
+    else {
+        return Ok(None);
     };
 
-    // 7. Review and validate before asking to save.
+    // 8. Review and validate before asking to save.
     let contents = render_profile(&partial)?;
     print_summary(&partial, &(targets.display)(&path, global));
     if confirm(&theme, "Save this profile?", true)? != Some(true) {
@@ -524,6 +544,99 @@ pub fn run_wizard(targets: WizardTargets) -> Result<Option<WizardOutcome>> {
         agent_command: agent.command().to_string(),
         overwrite,
     }))
+}
+
+/// The recommended settings are the defaults of the questions they replace, so
+/// they need an agent whose hosts are known and a working native sandbox.
+fn offers_recommended(agent: &CodingAgent) -> bool {
+    !cfg!(windows) && !matches!(agent, CodingAgent::Other(_))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecommendedChoice {
+    Accept { docker: bool },
+    Customize,
+}
+
+/// The answers to "Use these settings?". Esc cancels.
+fn recommended_choices(docker: bool) -> Vec<(&'static str, RecommendedChoice)> {
+    let mut choices = vec![("Yes", RecommendedChoice::Accept { docker: false })];
+    if docker {
+        choices.push((
+            "Yes, with Docker",
+            RecommendedChoice::Accept { docker: true },
+        ));
+    }
+    choices.push(("Customize", RecommendedChoice::Customize));
+    choices
+}
+
+/// A cloud sandbox is already its own VM, so Docker isn't offered inside one.
+fn offers_docker(agent: &CodingAgent) -> bool {
+    agent.in_default_docker_image() && !crate::handlers::sandboxes::in_cloud_sandbox()
+}
+
+/// The files hidden by default: the fixed list, the local file the secrets
+/// come from, then what was `found` on this machine.
+fn files_to_hide(found: &[String], credentials: &CredentialSource) -> Vec<String> {
+    let mut files: Vec<String> = PROTECTED_READ.iter().map(|file| file.to_string()).collect();
+    let secrets_file = match credentials {
+        CredentialSource::File { path, .. } => {
+            Some(path.strip_prefix("./").unwrap_or(path).to_string())
+        }
+        CredentialSource::None | CredentialSource::Vault { .. } => None,
+    };
+    for entry in secrets_file.into_iter().chain(found.iter().cloned()) {
+        if !files.contains(&entry) {
+            files.push(entry);
+        }
+    }
+    files
+}
+
+/// Picks the profile's name and path, asking before an existing profile is
+/// replaced. `accepted_name` is used without asking when it is free. Returns
+/// `None` when the user cancels.
+fn choose_target(
+    theme: &ColorfulTheme,
+    targets: &WizardTargets,
+    global: bool,
+    default_name: &str,
+    accepted_name: Option<&str>,
+) -> Result<Option<(String, PathBuf, bool)>> {
+    let mut default_name = default_name.to_string();
+    let mut accepted_name = accepted_name.map(str::to_string);
+    loop {
+        let name = match accepted_name.take() {
+            Some(name) => name,
+            None => text(theme, "Profile name", Some(&default_name), false)?,
+        };
+        if let Err(error) = (targets.validate_name)(&name) {
+            println!("{error}");
+            continue;
+        }
+        let path = (targets.resolve)(&name, global)?;
+        if !path.exists() {
+            return Ok(Some((name, path, false)));
+        }
+        if targets.force {
+            return Ok(Some((name, path, true)));
+        }
+        let shown = (targets.display)(&path, global);
+        match select(
+            theme,
+            &format!("{shown} already exists"),
+            &["Choose a different name", "Overwrite it", "Cancel"],
+            0,
+        )? {
+            Some(0) => default_name = format!("{name}-2"),
+            Some(1) if confirm(theme, &format!("Replace {shown}?"), false)? == Some(true) => {
+                return Ok(Some((name, path, true)))
+            }
+            Some(1) => {}
+            _ => return Ok(None),
+        }
+    }
 }
 
 fn prompt_secrets(theme: &ColorfulTheme) -> Result<Vec<SecretGrant>> {
@@ -567,6 +680,12 @@ fn prompt_secrets(theme: &ColorfulTheme) -> Result<Vec<SecretGrant>> {
 fn print_summary(answers: &WizardAnswers, path: &str) {
     println!("\nProfile: {path}");
     println!("  Agent:       {}", answers.agent.label());
+    print_settings(answers);
+    println!("  MCP, hooks:  off\n");
+}
+
+/// The part of the summary the recommended settings show too.
+fn print_settings(answers: &WizardAnswers) {
     match &answers.credentials {
         CredentialSource::None => println!("  Credentials: none"),
         CredentialSource::File { path, .. } => println!("  Credentials: from {path}"),
@@ -601,9 +720,8 @@ fn print_summary(answers: &WizardAnswers, path: &str) {
             "no extra protection".to_owned()
         }
     );
-    println!("  MCP, hooks:  off");
     println!(
-        "  Sandbox:     {}\n",
+        "  Sandbox:     {}",
         if answers.docker { "Docker" } else { "native" }
     );
 }
@@ -692,6 +810,73 @@ mod tests {
         assert!(profile.mcp_servers.is_empty());
         assert!(profile.allow_hooks.is_empty());
         assert_eq!(profile.filesystem.deny_read, PROTECTED_READ);
+    }
+
+    #[test]
+    fn recommended_settings_hide_found_files_and_allow_only_needed_hosts() {
+        let files = files_to_hide(
+            &["~/.npmrc".into(), "~/.ssh".into()],
+            &CredentialSource::None,
+        );
+        assert_eq!(files, vec!["~/.ssh", "~/.aws", ".env", "~/.npmrc"]);
+        let credentials = CredentialSource::Vault {
+            vault: "app-dev".into(),
+            secrets: vec![grant(false)],
+        };
+        let recommended =
+            WizardAnswers::recommended(CodingAgent::ClaudeCode, credentials, files.clone());
+        let profile = parse(&render_profile(&recommended).unwrap());
+        assert_eq!(profile.filesystem.deny_read, files);
+        assert!(profile.filesystem.deny_write.contains(&".git".to_string()));
+        assert_eq!(
+            profile.egress_hosts.unwrap(),
+            vec!["api.anthropic.com", "platform.claude.com", "api.github.com"]
+        );
+        assert_eq!(
+            profile.sandbox.backend,
+            crate::models::agent::SandboxBackend::Native
+        );
+        assert_eq!(profile.secrets.vault.as_deref(), Some("app-dev"));
+    }
+
+    #[test]
+    fn the_local_secrets_file_is_hidden_once() {
+        let hidden = |path: &str| {
+            files_to_hide(
+                &["config/keys.txt".into()],
+                &CredentialSource::File {
+                    path: path.into(),
+                    secrets: vec![grant(false)],
+                },
+            )
+        };
+        let expected = ["~/.ssh", "~/.aws", ".env", "config/keys.txt"];
+        assert_eq!(hidden("config/keys.txt"), expected);
+        assert_eq!(hidden("./config/keys.txt"), expected);
+        assert_eq!(hidden("./.env"), expected);
+        assert!(hidden("/srv/agent/keys").contains(&"/srv/agent/keys".to_string()));
+    }
+
+    #[test]
+    fn recommended_choices_offer_docker_only_when_available() {
+        let labels = |docker| -> Vec<&str> {
+            recommended_choices(docker)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect()
+        };
+        assert_eq!(labels(true), vec!["Yes", "Yes, with Docker", "Customize"]);
+        assert_eq!(labels(false), vec!["Yes", "Customize"]);
+        assert_eq!(
+            recommended_choices(true)[1].1,
+            RecommendedChoice::Accept { docker: true }
+        );
+    }
+
+    #[test]
+    fn an_agent_with_unknown_hosts_gets_every_question() {
+        assert!(!offers_recommended(&CodingAgent::Other("aider".into())));
+        assert_eq!(offers_recommended(&CodingAgent::ClaudeCode), !cfg!(windows));
     }
 
     #[test]
