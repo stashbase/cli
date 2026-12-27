@@ -510,7 +510,10 @@ async fn check_secret_bindings(
         let scope = match (source.vault, &profile.project, &profile.environment) {
             (Some(vault), _, _) => (vault.to_owned(), VAULT_ENVIRONMENT.to_owned()),
             (None, Some(project), Some(environment)) => (project.clone(), environment.clone()),
-            _ => bail!("Set 'vault' in [secrets] to use secret bindings in a cloud sandbox."),
+            _ => bail!(
+                "No vault is set for '{name}'. Set 'vault' in [secrets], or use a path such as from = \"my-vault/{}\".",
+                source.name
+            ),
         };
         by_source.entry(scope).or_default().push(source.name);
     }

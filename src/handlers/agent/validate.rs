@@ -321,21 +321,20 @@ fn validate_runtime_requirements(profile: &AgentProfile) -> Vec<Check> {
 
 fn validate_remote_profile(profile: &AgentProfile) -> Vec<Check> {
     let mut checks = Vec::new();
-    let needs_project_environment = !profile.secrets.bindings.is_empty();
+    let has_secret_bindings = !profile.secrets.bindings.is_empty();
     if profile.file.is_some()
         || (profile.secrets.bindings.is_empty() && profile.personal_credentials.is_empty())
-        || (needs_project_environment
-            && (profile.secrets.project.is_none() || profile.secrets.environment.is_none()))
+        || profile.secret_source_error().is_some()
     {
         checks.push(fail(
             "Remote session profile",
-            "--remote requires 'vault' in [secrets] when [secrets.*] bindings are used, or supports personal-credential-only bindings without a local file. Egress-only profiles are not supported."
+            "--remote needs a vault for every [secrets.*] binding (set 'vault' in [secrets] or use vault/NAME in 'from'), or personal credentials, and doesn't support a local file. Egress-only profiles are not supported."
                 .to_owned(),
         ));
     } else {
         checks.push(ok(
             "Remote session profile",
-            if needs_project_environment {
+            if has_secret_bindings {
                 "Vault-backed secret bindings are compatible with --remote.".to_owned()
             } else {
                 "Personal credentials are compatible with --remote without a vault.".to_owned()
@@ -399,22 +398,7 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
         profile.secrets.bindings.is_empty() && profile.personal_credentials.is_empty();
     let personal_credentials_only =
         profile.secrets.bindings.is_empty() && !profile.personal_credentials.is_empty();
-    let valid_source = if personal_credentials_only {
-        profile.file.is_none()
-            && matches!(
-                (&profile.secrets.project, &profile.secrets.environment),
-                (None, None) | (Some(_), Some(_))
-            )
-    } else {
-        matches!(
-            (
-                &profile.file,
-                &profile.secrets.project,
-                &profile.secrets.environment
-            ),
-            (Some(_), None, None) | (None, Some(_), Some(_)) | (Some(_), Some(_), Some(_))
-        )
-    };
+    let source_error = profile.secret_source_error();
     if egress_only {
         if matches!(
             (
@@ -435,7 +419,7 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
                 "An egress-only profile must not define 'file' or a [secrets] source.".to_owned(),
             ));
         }
-    } else if valid_source {
+    } else if source_error.is_none() {
         checks.push(ok(
             "Secret source",
             if personal_credentials_only {
@@ -448,21 +432,12 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
                         Some(vault) => format!("Vault '{vault}'"),
                         None => format!("Project '{project}'"),
                     },
-                    _ => unreachable!(),
+                    (None, None) => "Vaults named in each binding's 'from'".to_owned(),
                 }
             },
         ));
-    } else {
-        checks.push(fail(
-            "Secret source",
-            if personal_credentials_only {
-                "Personal credentials cannot use 'file' and, when [secrets] is set, it must name a 'vault'."
-                    .to_owned()
-            } else {
-                "Set 'vault' in [secrets], 'file', or both."
-                    .to_owned()
-            },
-        ));
+    } else if let Some(error) = source_error {
+        checks.push(fail("Secret source", error));
     }
 
     // A vault also fills in `project`, so name the field the user wrote.
@@ -2035,6 +2010,28 @@ mod tests {
         assert!(validate_profile(&profile)
             .iter()
             .any(|check| { check.status == Status::Fail && check.message.contains("{value}") }));
+    }
+
+    #[test]
+    fn accepts_bindings_that_name_their_vaults_without_a_root_vault() {
+        let paths: AgentProfile = toml::from_str(
+            "[secrets.A]\nfrom = \"one-app/KEY_A\"\nhosts = [\"api.example.com\"]\n",
+        )
+        .unwrap();
+        for checks in [validate_profile(&paths), validate_remote_profile(&paths)] {
+            let failed = checks
+                .iter()
+                .filter(|check| check.status == Status::Fail)
+                .map(|check| &check.message)
+                .collect::<Vec<_>>();
+            assert!(failed.is_empty(), "{failed:?}");
+        }
+
+        let plain: AgentProfile =
+            toml::from_str("[secrets.A]\nhosts = [\"api.example.com\"]\n").unwrap();
+        for checks in [validate_profile(&plain), validate_remote_profile(&plain)] {
+            assert!(checks.iter().any(|check| check.status == Status::Fail));
+        }
     }
 
     #[test]

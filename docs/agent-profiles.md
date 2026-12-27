@@ -156,6 +156,22 @@ paths = ["/user", "/repos/*"]
 
 The child process receives `GH_TOKEN` as a placeholder. When it makes a matching HTTP request (GET to `/user` or `/repos/*` on `api.github.com`), the proxy injects the real token. Any unmatched request is blocked.
 
+### Secrets from Several Vaults
+
+A binding reads the secret with its own name from the root `vault`. Set `from` to read another name, or `vault/NAME` to read from another vault:
+
+```toml
+[secrets.GITHUB_TOKEN]
+from = "shared/GITHUB_TOKEN"
+hosts = ["api.github.com"]
+
+[secrets.LINEAR_API_KEY]
+from = "my-app-development/LINEAR_API_KEY"
+hosts = ["api.linear.app"]
+```
+
+When every binding names its vault like this, you don't need `vault` or `file`. If any binding doesn't, set one of them.
+
 ## Filesystem, Network Restrictions, and Sandbox Backends
 
 Restrict what the child can read or write:

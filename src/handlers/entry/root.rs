@@ -1209,22 +1209,6 @@ pub async fn handle_cli(args: Cli) -> Exit {
 
                     let egress_only = profile.secrets.bindings.is_empty()
                         && profile.personal_credentials.is_empty();
-                    let personal_credentials_only = profile.secrets.bindings.is_empty()
-                        && !profile.personal_credentials.is_empty();
-                    let valid_source = if personal_credentials_only {
-                        profile.file.is_none()
-                            && matches!(
-                                (&profile.secrets.project, &profile.secrets.environment),
-                                (None, None) | (Some(_), Some(_))
-                            )
-                    } else {
-                        matches!(
-                            (&profile.file, &profile.secrets.project, &profile.secrets.environment),
-                            (Some(_), None, None)
-                                | (None, Some(_), Some(_))
-                                | (Some(_), Some(_), Some(_))
-                        )
-                    };
                     if egress_only && !matches!((&profile.file, &profile.secrets.project, &profile.secrets.environment), (None, None, None)) {
                         eprintln!(
                             "Egress-only agent profile '{}' must not define 'file' or a [secrets] source.",
@@ -1232,9 +1216,9 @@ pub async fn handle_cli(args: Cli) -> Exit {
                         );
                         return Ok(Exit::failed(ErrorKind::Validation));
                     }
-                    if !egress_only && !valid_source {
+                    if let Some(error) = profile.secret_source_error().filter(|_| !egress_only) {
                         eprintln!(
-                            "Agent profile '{}' has an invalid secret source configuration.",
+                            "Agent profile '{}' has an invalid secret source. {error}",
                             agent_run.profile
                         );
                         return Ok(Exit::failed(ErrorKind::Validation));
@@ -1464,18 +1448,7 @@ pub async fn handle_cli(args: Cli) -> Exit {
                         let (project, environment) = if profile.secrets.bindings.is_empty() {
                             (None, None)
                         } else {
-                            let (Some(project), Some(environment)) =
-                                (profile.secrets.project.clone(), profile.secrets.environment.clone())
-                            else {
-                                anyhow::bail!(
-                                    "--remote requires 'vault' in [secrets] when using [secrets.*] bindings."
-                                );
-                            };
-                            if profile.secrets.uses_other_vaults() {
-                                profile.secrets.session_scope()
-                            } else {
-                                (Some(project), Some(environment))
-                            }
+                            profile.secrets.session_scope()
                         };
                         // Keep ordinary egress separate from per-secret destinations. The
                         // control plane applies `egress_hosts` to uncredentialed requests and
