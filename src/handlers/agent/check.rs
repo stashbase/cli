@@ -1,5 +1,5 @@
 //! `agent check`: what a coding agent started in this directory, without a
-//! sandbox, could read. Looks only in known places, on this machine; prints
+//! sandbox, could read, and where it could send it. Looks only in known places, on this machine; prints
 //! names and counts, never values. `agent init` uses the same findings to
 //! suggest what a profile should block.
 
@@ -18,6 +18,7 @@ use crate::{
     handlers::{
         agent::{
             env_check::{credential_looking_inherited_env, secret_likeness},
+            explain::{host_listed, reachable_hosts},
             profiles::{profile_not_found_error, source_label},
             validate::ensure_profile_is_valid,
         },
@@ -179,6 +180,101 @@ impl Exposure {
             .iter()
             .map(|file| literal_entry(&file.path));
         home.chain(project).collect()
+    }
+}
+
+/// Where the agent can send data. Taken from the profile's rules only; no
+/// connection is made.
+#[derive(Debug, Serialize)]
+struct Network {
+    /// Any request may go to any host, apart from `except`.
+    any_host: bool,
+    /// Hosts any request may go to. Empty when `any_host` is set.
+    hosts: Vec<String>,
+    /// Hosts only requests that carry a profile secret may go to.
+    secret_hosts: Vec<String>,
+    /// Denied hosts the lists above would otherwise cover.
+    except: Vec<String>,
+}
+
+impl Network {
+    fn unrestricted() -> Self {
+        Self {
+            any_host: true,
+            hosts: Vec::new(),
+            secret_hosts: Vec::new(),
+            except: Vec::new(),
+        }
+    }
+
+    fn of_profile(profile: &AgentProfile) -> Self {
+        let reachable = reachable_hosts(profile);
+        let denied = reachable.denied;
+        let allowed = |hosts: Vec<String>| {
+            let mut hosts = hosts
+                .into_iter()
+                .filter(|host| !host_listed(Some(&denied), host))
+                .collect::<Vec<_>>();
+            hosts.sort();
+            hosts.dedup();
+            hosts
+        };
+        let mut hosts = allowed(reachable.egress);
+        let mut secret_hosts = allowed(
+            reachable
+                .credentials
+                .into_iter()
+                .flat_map(|credential| credential.hosts)
+                .collect(),
+        );
+        secret_hosts.retain(|host| !host_listed(Some(&hosts), host));
+        let mut except = denied;
+        except.retain(|host| {
+            host_listed(Some(&hosts), host) || host_listed(Some(&secret_hosts), host)
+        });
+        let any_host = hosts.iter().any(|host| host == "*");
+        if any_host {
+            hosts.clear();
+        }
+        Self {
+            any_host,
+            hosts,
+            secret_hosts,
+            except,
+        }
+    }
+
+    /// Lines for the report. A summary has counts only, so it can be shared.
+    fn describe(&self, summary: bool) -> String {
+        let list = |hosts: &[String]| {
+            let count = plural(hosts.len(), "host", "hosts");
+            if hosts.iter().any(|host| host == "*") {
+                "any host".to_owned()
+            } else if summary {
+                count
+            } else {
+                format!("{count}:\n  {}", hosts.join(", "))
+            }
+        };
+        let mut lines = Vec::new();
+        if self.any_host {
+            lines.push("It can send data to any host your machine can reach.".to_owned());
+        } else if !self.hosts.is_empty() {
+            lines.push(format!("It can send data to {}", list(&self.hosts)));
+        } else if self.secret_hosts.is_empty() {
+            lines.push("It can't send data to any host.".to_owned());
+        }
+        if !self.secret_hosts.is_empty() {
+            lines.push(format!(
+                "With a profile secret, where its rules allow, it can{} reach {}",
+                if lines.is_empty() { "" } else { " also" },
+                list(&self.secret_hosts)
+            ));
+        }
+        if !self.except.is_empty() {
+            lines.push(format!("The profile blocks {}", list(&self.except)));
+        }
+        lines.join("\n")
     }
 }
 
@@ -555,6 +651,14 @@ struct ProfileReport<'a> {
     #[serde(flatten)]
     check: &'a ProfileCheck,
     still_readable: &'a Exposure,
+    network: &'a Network,
+}
+
+#[derive(Serialize)]
+struct ExposureReport<'a> {
+    #[serde(flatten)]
+    exposure: &'a Exposure,
+    network: &'a Network,
 }
 
 fn handle_profile_check(command: AgentCheckCommand, cwd: &Path, json: bool) -> Result<()> {
@@ -577,10 +681,12 @@ fn handle_profile_check(command: AgentCheckCommand, cwd: &Path, json: bool) -> R
     };
     ensure_profile_is_valid(&loaded.profile)?;
     let (check, readable) = check_profile(name, loaded.source, &loaded.profile, cwd)?;
+    let network = Network::of_profile(&loaded.profile);
     if json {
         let report = ProfileReport {
             check: &check,
             still_readable: &readable,
+            network: &network,
         };
         println!("{}", get_formatted_json_string(&report, true)?);
         return Ok(());
@@ -598,9 +704,11 @@ fn handle_profile_check(command: AgentCheckCommand, cwd: &Path, json: bool) -> R
     }
     if readable.is_empty() {
         println!("The agent can read none of the credentials found.");
+        println!("\n{}", network.describe(command.summary));
     } else {
         println!("\nThe agent can still read:");
         print_totals(&readable);
+        println!("\n{}", network.describe(command.summary));
         if !command.summary {
             print_details(&readable);
         }
@@ -638,8 +746,13 @@ pub fn handle_agent_check_command(
         return handle_profile_check(command, &cwd, json);
     }
     let exposure = find_exposure(&cwd);
+    let network = Network::unrestricted();
     if json {
-        println!("{}", get_formatted_json_string(&exposure, true)?);
+        let report = ExposureReport {
+            exposure: &exposure,
+            network: &network,
+        };
+        println!("{}", get_formatted_json_string(&report, true)?);
         return Ok(());
     }
     if exposure.is_empty() {
@@ -649,6 +762,7 @@ pub fn handle_agent_check_command(
     }
     println!("An agent started here without a sandbox can read:");
     print_totals(&exposure);
+    println!("\n{}", network.describe(command.summary));
     if !command.summary {
         print_details(&exposure);
     }
@@ -697,4 +811,114 @@ pub fn handle_agent_check_command(
         silent,
         json,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn network(profile: &str) -> Network {
+        Network::of_profile(&toml::from_str(profile).unwrap())
+    }
+
+    const SECRET: &str = r#"
+[secrets.TOKEN]
+[[secrets.TOKEN.rules]]
+effect = "allow"
+hosts = ["api.github.com"]
+methods = ["GET"]
+paths = ["*"]
+[[secrets.TOKEN.rules]]
+effect = "deny"
+hosts = ["uploads.github.com"]
+methods = ["GET"]
+paths = ["*"]
+"#;
+
+    #[test]
+    fn without_a_profile_data_can_go_anywhere() {
+        assert_eq!(
+            Network::unrestricted().describe(false),
+            "It can send data to any host your machine can reach."
+        );
+    }
+
+    #[test]
+    fn limited_hosts_are_listed_and_a_summary_only_counts_them() {
+        let network = network(r#"egress_hosts = ["b.example", "a.example"]"#);
+        assert_eq!(
+            network.describe(false),
+            "It can send data to 2 hosts:\n  a.example, b.example"
+        );
+        assert_eq!(network.describe(true), "It can send data to 2 hosts");
+    }
+
+    #[test]
+    fn a_wildcard_names_the_denied_hosts() {
+        let network = network("egress_hosts = [\"*\"]\ndeny_hosts = [\"x.example\"]");
+        assert!(network.any_host);
+        assert_eq!(
+            network.describe(false),
+            "It can send data to any host your machine can reach.\n\
+             The profile blocks 1 host:\n  x.example"
+        );
+        assert!(!network.describe(true).contains("x.example"));
+    }
+
+    #[test]
+    fn denied_hosts_are_left_out_and_unrelated_denials_are_not_shown() {
+        let network = network(
+            r#"
+egress_hosts = ["*.a.example", "b.example"]
+deny_hosts = ["x.a.example", "B.example", "other.example"]
+"#,
+        );
+        assert_eq!(network.hosts, ["*.a.example"]);
+        assert_eq!(network.except, ["x.a.example"]);
+    }
+
+    #[test]
+    fn hosts_only_a_secret_opens_are_separate() {
+        let only_secret = network(SECRET);
+        assert!(only_secret.hosts.is_empty());
+        assert_eq!(only_secret.secret_hosts, ["api.github.com"]);
+        assert_eq!(
+            only_secret.describe(false),
+            "With a profile secret, where its rules allow, it can reach 1 host:\n  \
+             api.github.com"
+        );
+
+        let both = network(&format!("egress_hosts = [\"a.example\"]\n{SECRET}"));
+        assert!(both.describe(true).contains("it can also reach 1 host"));
+
+        let open = network(&format!("egress_hosts = [\"*\"]\n{SECRET}"));
+        assert!(open.secret_hosts.is_empty());
+    }
+
+    #[test]
+    fn no_hosts_or_everything_denied_means_nowhere() {
+        for profile in ["", "egress_hosts = [\"*\"]\ndeny_hosts = [\"*\"]"] {
+            assert_eq!(
+                network(profile).describe(false),
+                "It can't send data to any host."
+            );
+        }
+    }
+
+    #[test]
+    fn json_keeps_the_existing_fields_at_the_top_level() {
+        let exposure = Exposure {
+            project_files: Vec::new(),
+            home: Vec::new(),
+            shell_variables: vec!["GH_TOKEN".to_owned()],
+        };
+        let network = Network::unrestricted();
+        let report = serde_json::to_value(ExposureReport {
+            exposure: &exposure,
+            network: &network,
+        })
+        .unwrap();
+        assert_eq!(report["shell_variables"][0], "GH_TOKEN");
+        assert_eq!(report["network"]["any_host"], true);
+    }
 }

@@ -50,6 +50,8 @@ An agent started here without a sandbox can read:
   1 file looks like production
   3 logins or keys in your home folder
 
+It can send data to any host your machine can reach.
+
 Project files
   .env.production  (2 likely secrets, production)
   .env  (3 likely secrets)
