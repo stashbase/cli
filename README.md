@@ -27,14 +27,11 @@ It's open source, and running agents on your own machine needs no account.
 ## Install
 
 ```bash
-# macOS (Apple Silicon)
-brew tap stashbase/homebrew-stashbase && brew trust stashbase/stashbase && brew install stashbase
-
-# Linux (x64)
+# macOS (Apple Silicon) and Linux (x64)
 curl -fsSL https://stashbase.dev/cli/install.sh | bash
 ```
 
-Windows and direct downloads: see [Installation](#installation).
+Homebrew, Windows and direct downloads: see [Installation](#installation).
 
 ## Quickstart
 
@@ -79,6 +76,14 @@ stashbase agent run --profile claude -- claude
 ```
 
 If the agent needs a host you haven't allowed, run `stashbase agent allow` in another terminal. You can allow it for this run or save it to the profile, and the agent can retry right away.
+
+**Or let your agent set it up.** Paste this into Claude Code or Codex:
+
+```text
+Follow https://stashbase.dev/setup.md and set up Stashbase in this project.
+```
+
+To have it write or change profiles later, add the [Stashbase skills](https://github.com/stashbase/skills) with `npx skills add stashbase/skills`. Use them in a normal session, not inside `agent run`.
 
 Rather start from an example? Copy a profile from [stashbase/agent-profiles](https://github.com/stashbase/agent-profiles): protect `.env`, packages only, GitHub and Stripe read-only, Linear MCP read-only.
 
@@ -294,7 +299,13 @@ Available for macOS on Apple Silicon, Linux x64 and Windows x64. Intel Macs are 
 
 ### macOS
 
-Use [Homebrew](https://brew.sh) for Apple Silicon:
+Use the installation script:
+
+```bash
+curl -fsSL https://stashbase.dev/cli/install.sh | bash
+```
+
+Or [Homebrew](https://brew.sh):
 
 ```bash
 brew tap stashbase/homebrew-stashbase

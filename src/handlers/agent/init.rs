@@ -138,6 +138,7 @@ fn run_interactive(global: bool, force: bool, json: bool) -> Result<()> {
     };
     println!("{verb} agent profile: {shown}");
     println!("Edit it any time to add rules, MCP servers or hooks.");
+    println!("Or ask your coding agent to, outside `agent run`: npx skills add stashbase/skills");
     println!(
         "\nStart the agent:\n  stashbase agent run --profile {} -- {}",
         outcome.profile, outcome.agent_command
