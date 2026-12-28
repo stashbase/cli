@@ -16,7 +16,7 @@ use crate::{
     utils::{
         env::{get_env_var, get_stashbase_api_key},
         output::ColorizeIfColoredOutput,
-        spinner::{new_spinner, Streams},
+        spinner::{new_spinner, request_spinner, Streams},
     },
     REQUEST_ABORTED,
 };
@@ -42,9 +42,13 @@ pub async fn handle_login_command(cmd: LoginCommand, current: &Config) -> Result
         None => config::resolve_profile_name(current)?,
     };
 
-    let login = cli_login::start(&device_name())
-        .await
-        .map_err(|error| anyhow!("{}", error.get_message()))?;
+    // Redrawn frames would fill up a log file.
+    let show_spinner = stderr().is_terminal();
+    let spinner = show_spinner.then(request_spinner);
+    let login = cli_login::start(&device_name()).await;
+    // Clears the line before anything else is printed.
+    drop(spinner);
+    let login = login.map_err(|error| anyhow!("{}", error.get_message()))?;
 
     eprintln!("Your code: {}", login.user_code);
     eprintln!("Open this page to log in:\n  {}\n", login.url);
@@ -53,15 +57,13 @@ pub async fn handle_login_command(cmd: LoginCommand, current: &Config) -> Result
         let _ = webbrowser::open(&login.url);
     }
     let waiting = "Waiting for you to authorize in the browser...";
-    // Redrawn frames would fill up a log file.
-    let spinner = if stderr().is_terminal() {
+    let spinner = if show_spinner {
         Some(new_spinner(waiting, Streams::Stderr))
     } else {
         eprintln!("{waiting}");
         None
     };
     let result = wait_for_key(&login.device_code, Duration::from_secs(login.expires_in)).await;
-    // Clears the line before anything else is printed.
     drop(spinner);
     let (api_key, workspace) = result?;
 
