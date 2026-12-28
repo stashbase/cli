@@ -1,4 +1,5 @@
 use std::{
+    io::{stderr, IsTerminal},
     process::Command,
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -15,6 +16,7 @@ use crate::{
     utils::{
         env::{get_env_var, get_stashbase_api_key},
         output::ColorizeIfColoredOutput,
+        spinner::{new_spinner, Streams},
     },
     REQUEST_ABORTED,
 };
@@ -50,10 +52,18 @@ pub async fn handle_login_command(cmd: LoginCommand, current: &Config) -> Result
     if get_env_var("SSH_CONNECTION").is_none() {
         let _ = webbrowser::open(&login.url);
     }
-    eprintln!("Waiting for you to authorize in the browser...");
-
-    let (api_key, workspace) =
-        wait_for_key(&login.device_code, Duration::from_secs(login.expires_in)).await?;
+    let waiting = "Waiting for you to authorize in the browser...";
+    // Redrawn frames would fill up a log file.
+    let spinner = if stderr().is_terminal() {
+        Some(new_spinner(waiting, Streams::Stderr))
+    } else {
+        eprintln!("{waiting}");
+        None
+    };
+    let result = wait_for_key(&login.device_code, Duration::from_secs(login.expires_in)).await;
+    // Clears the line before anything else is printed.
+    drop(spinner);
+    let (api_key, workspace) = result?;
 
     let storage = secure_store::set_api_key_for_profile(&profile, &api_key)
         .context("Logged in, but the API key could not be saved")?;
