@@ -117,6 +117,12 @@ fn device_name() -> String {
         .filter(|character| !character.is_control())
         .take(MAX_DEVICE_NAME_LENGTH)
         .collect();
+    // macOS turns "Radim's Mac mini" into "Radim--Mac-mini".
+    let name = name
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
     // API key names have at least two characters.
     if name.chars().count() < 2 {
         "Stashbase CLI".to_owned()
