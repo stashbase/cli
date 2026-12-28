@@ -4,6 +4,7 @@ pub mod deps;
 pub mod doctor;
 pub mod environments;
 pub mod generate;
+pub mod login;
 pub mod projects;
 pub mod pull;
 pub mod push;

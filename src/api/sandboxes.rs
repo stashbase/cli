@@ -129,7 +129,7 @@ fn message(code: &str, status: u16) -> &'static str {
         }
         "invalid_request" => "The request was not valid (check the name and repository link).",
         "rate_limited" => "Too many requests; wait a minute and try again.",
-        _ if status == 401 => "The API key was not accepted. Log in again with stashbase setup.",
+        _ if status == 401 => "The API key was not accepted. Log in again with stashbase login.",
         _ if status == 404 => "Cloud sandboxes are not available on this server.",
         _ => "The request failed on the server.",
     }

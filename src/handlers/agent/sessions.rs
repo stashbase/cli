@@ -564,7 +564,7 @@ pub async fn handle_sessions(
     if api_key.is_none() && !command.local && !silent {
         eprintln!(
             "\nShowing local sessions only. Remote sessions need a Stashbase account: \
-             stashbase setup"
+             stashbase login"
         );
     }
     Ok(())
@@ -626,7 +626,7 @@ pub async fn handle_revoke(
     let Some(api_key) = api_key else {
         anyhow::bail!(
             "No active local agent session found with ID '{session_id}'. Remote sessions need a \
-             Stashbase account: stashbase setup"
+             Stashbase account: stashbase login"
         );
     };
     let mut spinner = (!silent).then(request_spinner);

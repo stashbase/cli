@@ -24,10 +24,12 @@ Selection uses `STASHBASE_PROFILE`, then the configured default profile (or `def
 After installing Stashbase CLI, run:
 
 ```bash
-stashbase setup
+stashbase login
 ```
 
-This creates your initial profile (defaults to `default`) and prompts for your Stashbase API key. If you skip the API key, set it later with `stashbase config api-key set`.
+This opens your browser, where you pick a workspace and authorize the CLI. It creates a personal API key, named after your computer, and saves it in your profile. Use `--profile <name>` to save it in another one.
+
+Over SSH, open the printed link on any device. To paste an existing API key or choose output formats, run `stashbase setup`.
 
 For full documentation, visit [Stashbase CLI Documentation](https://docs.stashbase.dev/cli).
 

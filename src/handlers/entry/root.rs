@@ -48,6 +48,7 @@ use crate::{
             secrets::handle_secrets_commands,
             webhooks::handle_webhook_commands,
         },
+        login::handle_login_command,
         open::handle_open_dashboard,
         pull::entry::{handle_pull, HandlePullArgs},
         push::entry::{handle_push, HandlePushArgs},
@@ -584,6 +585,8 @@ pub async fn handle_cli(args: Cli) -> Exit {
             return print_error(handle_config_commands(cmd, &config, args.raw));
         } else if let EntityType::Setup(_) = args.entity_type {
             return print_error(setup(config));
+        } else if let EntityType::Login(cmd) = args.entity_type {
+            return print_error(handle_login_command(cmd, &config).await);
         }
 
         let profile_name = match config::resolve_profile_name(&config) {
@@ -717,7 +720,7 @@ pub async fn handle_cli(args: Cli) -> Exit {
             EntityType::Config(_) => {
                 unreachable!()
             }
-            EntityType::Setup(_) => {
+            EntityType::Setup(_) | EntityType::Login(_) => {
                 unreachable!()
             }
             EntityType::Secret(cmd) => {

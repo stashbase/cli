@@ -124,7 +124,7 @@ pub(crate) async fn handle_cloud_agent_run(
     );
     ensure!(
         !api_key.is_empty(),
-        "A Stashbase API key is required to create a cloud sandbox. Run stashbase setup."
+        "A Stashbase API key is required to create a cloud sandbox. Run stashbase login."
     );
 
     let index = git_output(&root, &["ls-files", "--stage", "-z"])?;

@@ -15,6 +15,7 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackedCommand {
     Setup,
+    Login,
     Pull,
     Push,
     Run,
@@ -28,12 +29,13 @@ pub enum TrackedCommand {
 
 impl TrackedCommand {
     /// The command is chosen from the parsed clap enum, never from argv text.
-    /// Tracked: setup, secrets pull, secrets push, run, secrets schema pull, scan install,
+    /// Tracked: setup, login, secrets pull, secrets push, run, secrets schema pull, scan install,
     /// agent init, agent run, agent docker build and ssh install. Everything
     /// else sends nothing.
     pub fn from_entity(entity: &EntityType) -> Option<Self> {
         match entity {
             EntityType::Setup(_) => Some(Self::Setup),
+            EntityType::Login(_) => Some(Self::Login),
             EntityType::Run(_) => Some(Self::Run),
             // Only `scan install` (adopting the git hook) is tracked within
             // `scan`; the checks themselves run from git hooks on every commit.
@@ -100,6 +102,7 @@ impl TrackedCommand {
     pub fn label(self) -> &'static str {
         match self {
             Self::Setup => "setup",
+            Self::Login => "login",
             Self::Pull => "pull",
             Self::Push => "push",
             Self::Run => "run",
