@@ -10,6 +10,7 @@ use crate::{
     api::cli_login::{self, LoginStatus},
     cmd::login::LoginCommand,
     config::{config, secure_store},
+    handlers::sandboxes::in_cloud_sandbox,
     models::config::Config,
     utils::{
         env::{get_env_var, get_stashbase_api_key},
@@ -24,6 +25,13 @@ const MAX_DEVICE_NAME_LENGTH: usize = 48;
 
 /// Gets a personal API key through the browser and saves it in a profile.
 pub async fn handle_login_command(cmd: LoginCommand, current: &Config) -> Result<()> {
+    // `STASHBASE_API_KEY` would win over the new key, which agents there could read.
+    if in_cloud_sandbox() {
+        bail!(
+            "This sandbox is already connected with its own read-only key, so you don't need to log in."
+        );
+    }
+
     let profile = match cmd.profile {
         Some(profile) => {
             config::validate_profile_name(&profile)?;
