@@ -8,6 +8,7 @@ use super::{
     doctor::DoctorCommand,
     environments::EnvironmentCommands,
     generate::GenerateCommand,
+    login::LoginCommand,
     projects::ProjectCommands,
     run::RunCommand,
     secrets::SecretArgs,
@@ -80,6 +81,9 @@ pub enum EntityType {
 
     /// Run a command with secrets from a vault
     Run(RunCommand),
+
+    /// Log in through your browser
+    Login(LoginCommand),
 
     /// Interactively configure Stashbase CLI
     Setup(SetupCommand),

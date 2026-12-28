@@ -1,5 +1,6 @@
 pub mod agent_secrets;
 pub mod auth;
+pub mod cli_login;
 pub mod client;
 pub mod dependencies;
 pub mod environments;

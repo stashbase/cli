@@ -56,6 +56,10 @@ pub enum ApiPath {
         path: Option<String>,
     },
     Whoami,
+    /// `stashbase login`
+    CliLogin {
+        path: Option<&'static str>,
+    },
     /// Vaults, by name or ID
     Vaults(Option<String>),
     /// The vault of a vault API key
@@ -113,6 +117,10 @@ impl fmt::Display for ApiPath {
                 None => write!(f, "v1/vault/secrets"),
             },
             ApiPath::Scan { path } => write!(f, "v2/scan/{}", path),
+            ApiPath::CliLogin { path } => match path {
+                Some(p) => write!(f, "v1/cli-login/{}", p),
+                None => write!(f, "v1/cli-login"),
+            },
             ApiPath::DependenciesCheck => write!(f, "v1/dependencies/check"),
             ApiPath::AgentSecretsResolve => write!(f, "v1/agent/secrets/resolve"),
             ApiPath::Workspace { path } => match path {
