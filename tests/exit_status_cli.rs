@@ -773,7 +773,7 @@ hosts = ["api.example.com"]
     for name in ["CC_API_KEY", "CODEX_API_KEY"] {
         assert!(
             all.lines()
-                .any(|line| line == format!("{name}=**STASHBASE_CC_API_KEY**")),
+                .any(|line| line == format!("{name}=**STASHBASE_MEMORY_KEY**")),
             "{name}:\n{all}"
         );
     }

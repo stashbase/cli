@@ -312,18 +312,17 @@ fn real_path(path: &Path) -> Option<std::path::PathBuf> {
     })
 }
 
-/// The name a run knows a secret by: the binding's name in remote runs, and
-/// its first child variable in local ones.
+/// The name a run knows a secret by, which its default placeholder contains.
+/// Local runs use a string `env`; remote runs and `env` lists use the
+/// binding's name.
 fn secret_child_name(
     name: &str,
     binding: &crate::models::agent::AgentBindingProfile,
     is_remote: bool,
 ) -> String {
-    if is_remote {
-        name.to_owned()
-    } else {
-        let names = binding.env_names(name);
-        names.first().copied().unwrap_or(name).to_owned()
+    match &binding.env {
+        Some(crate::models::agent::AgentBindingEnv::Name(env)) if !is_remote => env.clone(),
+        _ => name.to_owned(),
     }
 }
 
@@ -461,8 +460,11 @@ fn stdio_mcp_servers(
                                 .secrets
                                 .bindings
                                 .get(&binding.binding)
-                                .map(|secret| secret_child_name(&binding.binding, secret, false))
-                                .unwrap_or_else(|| binding.binding.clone()),
+                                .and_then(|secret| {
+                                    secret.env_names(&binding.binding).first().copied()
+                                })
+                                .unwrap_or(&binding.binding)
+                                .to_owned(),
                         ),
                     };
                     (key.clone(), value)
@@ -2779,13 +2781,14 @@ env = ["LINEAR_API_KEY", "LINEAR_TOKEN"]
                 ("LINEAR".to_owned(), linear.clone()),
             ])
         );
-        // A local run knows a secret by its first variable.
+        // A local run knows a secret by its `env` string, or by the binding's
+        // name when `env` is a list.
         assert_eq!(
             child_env_names(&profile, false),
             HashMap::from([
-                ("CC_API_KEY".to_owned(), memory),
+                ("MEMORY".to_owned(), memory),
                 ("PLAIN".to_owned(), names(&["PLAIN"])),
-                ("LINEAR_API_KEY".to_owned(), linear),
+                ("LINEAR".to_owned(), linear),
             ])
         );
     }

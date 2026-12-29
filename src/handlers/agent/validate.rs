@@ -20,9 +20,9 @@ use crate::{
     config::config,
     handlers::agent::env_check,
     models::agent::{
-        AgentFieldCondition, AgentHttpRule, AgentHttpRuleEffect, AgentMcpEnvBinding,
-        AgentMcpEnvValue, AgentMcpServer, AgentMcpTransport, AgentProfile, AgentScalar,
-        STDIO_MCP_HOST,
+        AgentBindingEnv, AgentFieldCondition, AgentHttpRule, AgentHttpRuleEffect,
+        AgentMcpEnvBinding, AgentMcpEnvValue, AgentMcpServer, AgentMcpTransport, AgentProfile,
+        AgentScalar, STDIO_MCP_HOST,
     },
     utils::output::{get_formatted_json_string, ColorizeIfColoredOutput},
 };
@@ -651,6 +651,28 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
             checks.push(fail(
                 format!("Binding '{target}' value_template"),
                 "Must contain '{value}' so the proxy can inject the credential.".to_owned(),
+            ));
+        }
+    }
+    // Local placeholders contain a string `env`, or the binding's name when
+    // `env` is a list, so these two bindings would share one.
+    for (target, secret) in &profile.secrets.bindings {
+        let Some(AgentBindingEnv::Name(env)) = &secret.env else {
+            continue;
+        };
+        let Some(AgentBindingEnv::Names(names)) = profile
+            .secrets
+            .bindings
+            .get(env)
+            .and_then(|other| other.env.as_ref())
+        else {
+            continue;
+        };
+        // Already reported as a shared variable when the list has it too.
+        if !names.contains(env) {
+            checks.push(fail(
+                format!("Secret binding '{target}' env"),
+                format!("'env' can't be '{env}', the name of a binding whose 'env' is a list. Rename binding '{env}'."),
             ));
         }
     }
@@ -2274,6 +2296,22 @@ mod tests {
         assert!(config_env_failures(&profile)
             .iter()
             .any(|message| message.contains("b_key is already provided by [secrets.KEY]")));
+    }
+
+    #[test]
+    fn rejects_an_env_name_equal_to_another_bindings_name_when_that_one_has_a_list() {
+        let failures = |env: &str| {
+            binding_env_failures(&format!(
+                "[secrets.MEMORY]\nenv = {env}\nhosts = [\"api.example.com\"]\n[secrets.OTHER]\nenv = \"MEMORY\"\nhosts = [\"api.example.com\"]\n"
+            ))
+        };
+        let listed = failures("[\"A_KEY\", \"B_KEY\"]");
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(listed[0].contains("'env' can't be 'MEMORY'"), "{listed:?}");
+        // A name in both lists is reported once, as a shared variable.
+        assert_eq!(failures("[\"MEMORY\", \"B_KEY\"]").len(), 1);
+        // With a string `env` the two never share a placeholder.
+        assert!(failures("\"A_KEY\"").is_empty());
     }
 
     #[test]
