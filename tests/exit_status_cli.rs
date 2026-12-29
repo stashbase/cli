@@ -738,6 +738,52 @@ fn agent_run_passes_the_childs_exit_status_through() {
     }
 }
 
+/// Every name in an `env` list holds the same placeholder, even where the
+/// shell has a real value under one of them.
+#[cfg(target_os = "macos")]
+#[test]
+fn agent_run_gives_every_name_in_an_env_list_the_placeholder() {
+    let project = Project::new();
+    std::fs::write(project.cwd.join("secrets.env"), "MEMORY_KEY=real-file\n").unwrap();
+    project.write_profile(
+        "p",
+        r#"file = "secrets.env"
+egress_hosts = ["example.com"]
+
+[secrets.MEMORY_KEY]
+env = ["CC_API_KEY", "CODEX_API_KEY"]
+hosts = ["api.example.com"]
+"#,
+    );
+
+    let out = project.run_with(
+        &["agent", "run", "--profile", "p", "--", "env"],
+        &[
+            ("CODEX_API_KEY", "real-shell"),
+            ("MEMORY_KEY", "real-shell"),
+        ],
+    );
+    let all = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    if all.contains("Operation not permitted") {
+        eprintln!("skipping: the macOS sandbox cannot be applied from inside another sandbox");
+        return;
+    }
+
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    for name in ["CC_API_KEY", "CODEX_API_KEY"] {
+        assert!(
+            all.lines()
+                .any(|line| line == format!("{name}=**STASHBASE_CC_API_KEY**")),
+            "{name}:\n{all}"
+        );
+    }
+    assert!(!all.contains("real-"), "{all}");
+    assert!(
+        !all.lines().any(|line| line.starts_with("MEMORY_KEY=")),
+        "{all}"
+    );
+}
+
 // ---- commands whose Ok(true) means "a check failed" -----------------------
 
 #[test]

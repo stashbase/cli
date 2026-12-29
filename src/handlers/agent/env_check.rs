@@ -85,11 +85,11 @@ pub(crate) fn conflicting_binding(profile: &AgentProfile, name: &str) -> Option<
         binding_names.sort();
         for binding_name in binding_names {
             let binding = &bindings[binding_name];
-            let env = binding.env.as_deref().unwrap_or(binding_name);
-            let from = binding.source(binding_name).name;
+            let mut names = binding.env_names(binding_name);
+            names.push(binding.source(binding_name).name);
             // Case-insensitive: Windows treats `github_token` and
             // `GITHUB_TOKEN` as the same variable.
-            if env.eq_ignore_ascii_case(name) || from.eq_ignore_ascii_case(name) {
+            if names.iter().any(|taken| taken.eq_ignore_ascii_case(name)) {
                 return Some(format!("[{table}.{binding_name}]"));
             }
         }
@@ -299,10 +299,9 @@ pub(crate) fn credential_looking_inherited_env(
         .chain(&profile.personal_credentials);
     let mut provided = bindings
         .flat_map(|(name, binding)| {
-            [
-                binding.env.as_deref().unwrap_or(name),
-                binding.source(name).name,
-            ]
+            let mut names = binding.env_names(name);
+            names.push(binding.source(name).name);
+            names
         })
         .chain(profile.config_env.keys().map(String::as_str))
         .chain(RESERVED_CHILD_ENV.iter().copied())
@@ -459,7 +458,7 @@ mod tests {
     fn binding(from: Option<&str>, env: Option<&str>) -> AgentBindingProfile {
         let mut binding: AgentBindingProfile = toml::from_str("").unwrap();
         binding.from = from.map(str::to_owned);
-        binding.env = env.map(str::to_owned);
+        binding.env = env.map(Into::into);
         binding
     }
 
@@ -584,6 +583,35 @@ mod tests {
             .into_iter()
             .map(|(name, _)| name)
             .collect()
+    }
+
+    #[test]
+    fn every_name_in_an_env_list_belongs_to_its_binding() {
+        for table in ["secrets", "personal_credentials"] {
+            let profile: AgentProfile = toml::from_str(&format!(
+                "[{table}.MEMORY]\nfrom = \"MEMORY_KEY\"\nenv = [\"CC_API_KEY\", \"CODEX_API_KEY\"]\n"
+            ))
+            .unwrap();
+            for name in ["CC_API_KEY", "CODEX_API_KEY", "codex_api_key", "MEMORY_KEY"] {
+                assert_eq!(
+                    conflicting_binding(&profile, name),
+                    Some(format!("[{table}.MEMORY]")),
+                    "{name}"
+                );
+            }
+            assert_eq!(
+                flagged_names(
+                    &profile,
+                    &[
+                        ("CC_API_KEY", "real"),
+                        ("CODEX_API_KEY", "real"),
+                        ("MEMORY_KEY", "real"),
+                        ("OTHER_API_KEY", "real"),
+                    ],
+                ),
+                ["OTHER_API_KEY"]
+            );
+        }
     }
 
     #[test]

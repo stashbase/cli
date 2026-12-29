@@ -136,7 +136,7 @@ fn infer_remote_agent_type(command: &[String]) -> &'static str {
 fn remote_codex_command_with_mcp_binding_headers(
     command: &[String],
     bindings: &[crate::api::remote_proxy::RemoteBinding],
-    child_env: &HashMap<String, String>,
+    child_env: &HashMap<String, Vec<String>>,
     sandbox: Option<(crate::models::agent::SandboxBackend, &str)>,
 ) -> anyhow::Result<Vec<String>> {
     if infer_remote_agent_type(command) != "codex" {
@@ -197,7 +197,7 @@ fn codex_config_path() -> Option<std::path::PathBuf> {
 fn codex_mcp_binding_header_overrides(
     config: &toml::Value,
     bindings: &[crate::api::remote_proxy::RemoteBinding],
-    child_env: &HashMap<String, String>,
+    child_env: &HashMap<String, Vec<String>>,
 ) -> Vec<String> {
     let Some(servers) = config.get("mcp_servers").and_then(toml::Value::as_table) else {
         return Vec::new();
@@ -211,7 +211,7 @@ fn codex_mcp_binding_header_overrides(
             let binding = bindings.iter().find(|binding| {
                 child_env
                     .get(&binding.name)
-                    .is_some_and(|env| env == env_name)
+                    .is_some_and(|names| names.iter().any(|name| name == env_name))
             })?;
             if !is_toml_bare_key(server_name) || !is_toml_bare_key(&binding.header) {
                 return None;
@@ -312,6 +312,8 @@ fn real_path(path: &Path) -> Option<std::path::PathBuf> {
     })
 }
 
+/// The name a run knows a secret by: the binding's name in remote runs, and
+/// its first child variable in local ones.
 fn secret_child_name(
     name: &str,
     binding: &crate::models::agent::AgentBindingProfile,
@@ -320,8 +322,27 @@ fn secret_child_name(
     if is_remote {
         name.to_owned()
     } else {
-        binding.env.clone().unwrap_or_else(|| name.to_owned())
+        let names = binding.env_names(name);
+        names.first().copied().unwrap_or(name).to_owned()
     }
+}
+
+/// The child variables that get each binding's placeholder, keyed by
+/// `secret_child_name`.
+fn child_env_names(
+    profile: &crate::models::agent::AgentProfile,
+    is_remote: bool,
+) -> HashMap<String, Vec<String>> {
+    profile
+        .secrets
+        .bindings
+        .iter()
+        .chain(&profile.personal_credentials)
+        .map(|(name, binding)| {
+            let names = binding.env_names(name).into_iter().map(str::to_owned);
+            (secret_child_name(name, binding, is_remote), names.collect())
+        })
+        .collect()
 }
 
 /// Compiles every configured source into the single binding representation used
@@ -1360,6 +1381,7 @@ pub async fn handle_cli(args: Cli) -> Exit {
                             .iter()
                             .map(|(name, value)| (name.clone(), value.value()))
                             .collect(),
+                        child_env_names: child_env_names(&profile, is_remote),
                         stdio_mcp_servers: stdio_mcp_servers(&profile),
                     };
                     let policy_fingerprint = policy.fingerprint();
@@ -1558,18 +1580,7 @@ pub async fn handle_cli(args: Cli) -> Exit {
                                 eprintln!("Audit log: {}", audit_log.path().display());
                             }
                         }
-                        let child_env: HashMap<String, String> = profile
-                            .secrets
-                            .bindings
-                            .iter()
-                            .chain(profile.personal_credentials.iter())
-                            .map(|(name, secret)| {
-                                (
-                                    name.clone(),
-                                    secret.env.clone().unwrap_or_else(|| name.clone()),
-                                )
-                            })
-                            .collect();
+                        let child_env = child_env_names(&profile, true);
                         let source_env_names = remote_source_env_names(&bindings);
                         let sandbox_image_tag = (profile.sandbox.backend
                             == crate::models::agent::SandboxBackend::Docker)
@@ -2662,12 +2673,13 @@ fn spawn_remote_session_rotation(
 #[cfg(test)]
 mod tests {
     use super::{
-        audit_binding_sources, codex_mcp_binding_header_overrides, configured_host_matches,
-        directory_profile_git_warning, enabled_hooks, ensure_replacement_session_is_compatible,
-        exit_for, infer_remote_agent_type, is_bare_agent_hook, remote_bindings,
-        remote_codex_command_with_mcp_binding_headers, remote_session_rotation_delay_for,
-        remote_session_started_message, remote_session_transport_identity, remote_source_env_names,
-        secret_child_name, summarize_audit_events, uses_local_dependency_hook_broker_mode,
+        audit_binding_sources, child_env_names, codex_mcp_binding_header_overrides,
+        configured_host_matches, directory_profile_git_warning, enabled_hooks,
+        ensure_replacement_session_is_compatible, exit_for, infer_remote_agent_type,
+        is_bare_agent_hook, remote_bindings, remote_codex_command_with_mcp_binding_headers,
+        remote_session_rotation_delay_for, remote_session_started_message,
+        remote_session_transport_identity, remote_source_env_names, secret_child_name,
+        summarize_audit_events, uses_local_dependency_hook_broker_mode,
     };
     use crate::api::remote_proxy::{RemoteBinding, RemoteBindingSource};
     use crate::cmd::root::Cli;
@@ -2727,7 +2739,7 @@ arguments = { mode = "draft" }
             hosts: Vec::new(),
             rules: Vec::new(),
             from: None,
-            env: Some("GH_TOKEN".to_owned()),
+            env: Some("GH_TOKEN".into()),
             placeholder: None,
             header: None,
             value_template: None,
@@ -2740,6 +2752,92 @@ arguments = { mode = "draft" }
         assert_eq!(
             secret_child_name("GITHUB_TOKEN", &secret, true),
             "GITHUB_TOKEN"
+        );
+    }
+
+    #[test]
+    fn child_env_names_list_every_env_name_under_the_bindings_key() {
+        let profile: AgentProfile = toml::from_str(
+            r#"
+[secrets.MEMORY]
+env = ["CC_API_KEY", "CODEX_API_KEY"]
+[secrets.PLAIN]
+[personal_credentials.LINEAR]
+env = ["LINEAR_API_KEY", "LINEAR_TOKEN"]
+"#,
+        )
+        .unwrap();
+        let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
+        let linear: Vec<String> = names(&["LINEAR_API_KEY", "LINEAR_TOKEN"]);
+        let memory: Vec<String> = names(&["CC_API_KEY", "CODEX_API_KEY"]);
+
+        assert_eq!(
+            child_env_names(&profile, true),
+            HashMap::from([
+                ("MEMORY".to_owned(), memory.clone()),
+                ("PLAIN".to_owned(), names(&["PLAIN"])),
+                ("LINEAR".to_owned(), linear.clone()),
+            ])
+        );
+        // A local run knows a secret by its first variable.
+        assert_eq!(
+            child_env_names(&profile, false),
+            HashMap::from([
+                ("CC_API_KEY".to_owned(), memory),
+                ("PLAIN".to_owned(), names(&["PLAIN"])),
+                ("LINEAR_API_KEY".to_owned(), linear),
+            ])
+        );
+    }
+
+    #[test]
+    fn an_env_list_is_one_remote_binding_and_stays_out_of_the_request() {
+        let compile = |env: &str| {
+            let profile: AgentProfile = toml::from_str(&format!(
+                "[secrets.MEMORY]\n{env}\nhosts = [\"api.example.com\"]\n"
+            ))
+            .unwrap();
+            serde_json::to_value(remote_bindings(&profile)).unwrap()
+        };
+        let listed = compile("env = [\"CC_API_KEY\", \"CODEX_API_KEY\"]");
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed, compile(""));
+    }
+
+    #[test]
+    fn stdio_mcp_server_reads_a_binding_with_an_env_list() {
+        let profile: AgentProfile = toml::from_str(
+            r#"
+[secrets.MEMORY]
+env = ["CC_API_KEY", "CODEX_API_KEY"]
+[mcp_servers.memory]
+command = "memory"
+env = { KEY = { binding = "MEMORY" } }
+"#,
+        )
+        .unwrap();
+        let child_env = HashMap::from([("CC_API_KEY".to_owned(), "placeholder".to_owned())]);
+        let env = super::stdio_mcp_servers(&profile)["memory"]
+            .resolve_env(&child_env)
+            .unwrap();
+        assert_eq!(env["KEY"], "placeholder");
+    }
+
+    #[test]
+    fn codex_mcp_header_override_matches_any_name_in_an_env_list() {
+        let config: toml::Value =
+            toml::from_str("[mcp_servers.memory]\nbearer_token_env_var = \"CODEX_API_KEY\"\n")
+                .unwrap();
+        let profile: AgentProfile =
+            toml::from_str("[secrets.MEMORY]\nenv = [\"CC_API_KEY\", \"CODEX_API_KEY\"]\n")
+                .unwrap();
+        assert_eq!(
+            codex_mcp_binding_header_overrides(
+                &config,
+                &remote_bindings(&profile),
+                &child_env_names(&profile, true)
+            ),
+            ["mcp_servers.memory.http_headers.authorization=\"Bearer ${CODEX_API_KEY}\""]
         );
     }
 
@@ -2845,7 +2943,10 @@ arguments = { mode = "draft" }
             placeholder: "${STASHBASE_LINEAR_API_KEY}".to_owned(),
             value_template: "Bearer {value}".to_owned(),
         };
-        let child_env = HashMap::from([("LINEAR_API_KEY".to_owned(), "LINEAR_API_KEY".to_owned())]);
+        let child_env = HashMap::from([(
+            "LINEAR_API_KEY".to_owned(),
+            vec!["LINEAR_API_KEY".to_owned()],
+        )]);
         let secret = binding(RemoteBindingSource::Secret);
         let personal = binding(RemoteBindingSource::PersonalCredential);
 
@@ -2908,7 +3009,8 @@ arguments = { mode = "draft" }
             placeholder: "${STASHBASE_GH_TOKEN}".to_owned(),
             value_template: "Bearer {value}".to_owned(),
         }];
-        let child_env = HashMap::from([("GH_TOKEN".to_owned(), "GITHUB_PAT_TOKEN".to_owned())]);
+        let child_env =
+            HashMap::from([("GH_TOKEN".to_owned(), vec!["GITHUB_PAT_TOKEN".to_owned()])]);
         let command = vec!["codex".to_owned()];
 
         let native_result =

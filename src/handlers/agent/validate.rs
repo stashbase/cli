@@ -529,7 +529,7 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
         }
     }
 
-    let mut bindings: HashMap<crate::models::agent::SecretSource, Vec<&str>> = HashMap::new();
+    let mut bindings: HashMap<_, Vec<(&str, Vec<&str>)>> = HashMap::new();
     let mut child_envs: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut placeholders: HashMap<&str, Vec<&str>> = HashMap::new();
     for name in profile.secrets.bindings.keys() {
@@ -546,24 +546,39 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
         .iter()
         .chain(profile.personal_credentials.iter())
     {
-        let env = secret.env.as_deref().unwrap_or(target);
-        child_envs.entry(env).or_default().push(target);
-        if !valid_environment_name(env) {
-            checks.push(fail(
-                format!("Secret binding '{target}'"),
-                "The child environment variable name must use letters, digits, and underscores and cannot start with a digit."
-                    .to_owned(),
-            ));
-        }
-        if secret
-            .env
-            .as_deref()
-            .is_some_and(|env| env.trim().is_empty())
-        {
+        let env_names = secret.env_names(target);
+        if env_names.is_empty() {
             checks.push(fail(
                 format!("Secret binding '{target}' env"),
-                "'env' must not be empty when set.".to_owned(),
+                "'env' must list at least one variable name.".to_owned(),
             ));
+        }
+        for (index, env) in env_names.iter().copied().enumerate() {
+            // Case-insensitive, like `env_check::conflicting_binding`: Windows
+            // treats `api_key` and `API_KEY` as the same variable.
+            if env_names[..index]
+                .iter()
+                .any(|earlier| earlier.eq_ignore_ascii_case(env))
+            {
+                checks.push(fail(
+                    format!("Secret binding '{target}' env"),
+                    format!("'env' lists '{env}' more than once."),
+                ));
+                continue;
+            }
+            child_envs.entry(env).or_default().push(target);
+            if !valid_environment_name(env) {
+                checks.push(fail(
+                    format!("Secret binding '{target}'"),
+                    format!("The child environment variable name '{env}' must use letters, digits, and underscores and cannot start with a digit."),
+                ));
+            }
+            if secret.env.is_some() && env.trim().is_empty() {
+                checks.push(fail(
+                    format!("Secret binding '{target}' env"),
+                    "'env' must not be empty when set.".to_owned(),
+                ));
+            }
         }
         if secret.placeholder.as_deref().is_some_and(|placeholder| {
             placeholder.trim().is_empty() || placeholder.contains(['\r', '\n'])
@@ -597,7 +612,7 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
         bindings
             .entry(profile.resolved_source(target, secret))
             .or_default()
-            .push(target);
+            .push((target, env_names));
 
         if secret.hosts.is_empty() && secret.rules.is_empty() {
             checks.push(fail(
@@ -639,14 +654,17 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
             ));
         }
     }
-    for (source, targets) in bindings {
+    for (source, mut targets) in bindings {
         if targets.len() > 1 {
+            targets.sort();
+            let (targets, env_names): (Vec<_>, Vec<_>) = targets.into_iter().unzip();
             checks.push(fail(
                 "Secret bindings",
                 format!(
-                    "Source secret '{}' is bound to more than one child variable: {}.",
+                    "Source secret '{}' is bound to more than one child variable: {}. To expose it under several names, use one binding with env = {:?}.",
                     source.name,
-                    targets.join(", ")
+                    targets.join(", "),
+                    env_names.concat()
                 ),
             ));
         }
@@ -2184,6 +2202,91 @@ mod tests {
         assert!(error
             .to_string()
             .contains("declared in both [secrets] and [personal_credentials]"));
+    }
+
+    fn binding_env_failures(bindings: &str) -> Vec<String> {
+        let profile: AgentProfile =
+            toml::from_str(&format!("[secrets]\nvault = \"main\"\n{bindings}")).unwrap();
+        validate_profile(&profile)
+            .into_iter()
+            .filter(|check| check.status == Status::Fail)
+            .map(|check| check.message)
+            .collect()
+    }
+
+    #[test]
+    fn accepts_a_binding_with_several_env_names() {
+        for table in ["secrets", "personal_credentials"] {
+            let failures = binding_env_failures(&format!(
+                "[{table}.KEY]\nenv = [\"A_KEY\", \"B_KEY\"]\nhosts = [\"api.example.com\"]\n"
+            ));
+            assert!(failures.is_empty(), "{table}: {failures:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_env_lists() {
+        for (env, expected) in [
+            ("[]", "'env' must list at least one variable name."),
+            ("[\"A_KEY\", \"\"]", "'env' must not be empty when set."),
+            ("[\"A_KEY\", \"1BAD\"]", "cannot start with a digit"),
+            (
+                "[\"A_KEY\", \"A_KEY\"]",
+                "'env' lists 'A_KEY' more than once.",
+            ),
+            (
+                "[\"A_KEY\", \"a_key\"]",
+                "'env' lists 'a_key' more than once.",
+            ),
+        ] {
+            for table in ["secrets", "personal_credentials"] {
+                let failures = binding_env_failures(&format!(
+                    "[{table}.KEY]\nenv = {env}\nhosts = [\"api.example.com\"]\n"
+                ));
+                assert!(
+                    failures.iter().any(|message| message.contains(expected)),
+                    "{table} {env}: {failures:?}"
+                );
+                assert!(
+                    !failures
+                        .iter()
+                        .any(|message| message.contains("more than one binding")),
+                    "{table} {env}: {failures:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_an_env_list_name_another_binding_or_config_env_uses() {
+        let failures = binding_env_failures(
+            "[secrets.KEY]\nenv = [\"A_KEY\", \"OTHER\"]\nhosts = [\"api.example.com\"]\n[secrets.OTHER]\nhosts = [\"api.example.com\"]\n",
+        );
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].contains("'OTHER' is used by more than one binding"),
+            "{failures:?}"
+        );
+
+        let profile = config_env_profile(
+            "[config_env]\nb_key = \"x\"\n[secrets.KEY]\nenv = [\"A_KEY\", \"B_KEY\"]\n",
+        );
+        assert!(config_env_failures(&profile)
+            .iter()
+            .any(|message| message.contains("b_key is already provided by [secrets.KEY]")));
+    }
+
+    #[test]
+    fn duplicate_source_error_suggests_an_env_list() {
+        let failures = binding_env_failures(
+            "[secrets.GH_TOKEN]\nfrom = \"PAT\"\nhosts = [\"api.github.com\"]\n[secrets.GITHUB]\nfrom = \"PAT\"\nenv = \"GITHUB_TOKEN\"\nhosts = [\"api.github.com\"]\n",
+        );
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].contains("Source secret 'PAT' is bound to more than one child variable")
+                && failures[0].contains("env = [\"GH_TOKEN\", \"GITHUB_TOKEN\"]"),
+            "{failures:?}"
+        );
     }
 
     fn filesystem_test_profile(deny_read: &[&str]) -> AgentProfile {
