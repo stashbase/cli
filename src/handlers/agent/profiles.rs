@@ -149,7 +149,7 @@ fn effective_profile(profile: &AgentProfile) -> AgentProfile {
     }
     for (name, secret) in &mut effective.secrets.bindings {
         secret.from.get_or_insert_with(|| name.clone());
-        secret.env.get_or_insert_with(|| name.clone());
+        secret.env.get_or_insert_with(|| name.as_str().into());
         secret
             .placeholder
             .get_or_insert_with(|| format!("**STASHBASE_{name}**"));
@@ -174,7 +174,7 @@ fn effective_profile(profile: &AgentProfile) -> AgentProfile {
     }
     for (name, credential) in &mut effective.personal_credentials {
         credential.from.get_or_insert_with(|| name.clone());
-        credential.env.get_or_insert_with(|| name.clone());
+        credential.env.get_or_insert_with(|| name.as_str().into());
         credential
             .placeholder
             .get_or_insert_with(|| format!("**STASHBASE_{name}**"));
@@ -415,7 +415,7 @@ mod tests {
         let effective = effective_profile(&profile);
         let secret = &effective.secrets.bindings["GITHUB_TOKEN"];
         assert_eq!(secret.from.as_deref(), Some("GITHUB_TOKEN"));
-        assert_eq!(secret.env.as_deref(), Some("GITHUB_TOKEN"));
+        assert_eq!(secret.env, Some("GITHUB_TOKEN".into()));
         assert_eq!(secret.header.as_deref(), Some("Authorization"));
         assert_eq!(secret.value_template.as_deref(), Some("Bearer {value}"));
         assert_eq!(secret.rules[0].hosts, ["api.github.com"]);

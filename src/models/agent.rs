@@ -639,8 +639,8 @@ pub struct AgentBindingProfile {
     /// Source secret to request: `NAME`, or `vault/NAME` for a secret in another vault. Defaults
     /// to this profile entry's name.
     pub from: Option<String>,
-    /// Environment variable exposed to the child. Defaults to this profile entry's name.
-    pub env: Option<String>,
+    /// Environment variables exposed to the child. Defaults to this profile entry's name.
+    pub env: Option<AgentBindingEnv>,
     /// Opaque value exposed to clients that validate credential syntax locally.
     /// Defaults to `${STASHBASE_<binding name>}` for remote proxy sessions.
     pub placeholder: Option<String>,
@@ -649,6 +649,24 @@ pub struct AgentBindingProfile {
     /// Template for the header value. `{value}` is replaced only inside the proxy.
     /// Defaults to `Bearer {value}` for Authorization and `{value}` for other headers.
     pub value_template: Option<String>,
+}
+
+/// A binding's `env`: one variable name, or several that all get the same
+/// placeholder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "expected a variable name or a list of variable names"
+)]
+pub enum AgentBindingEnv {
+    Name(String),
+    Names(Vec<String>),
+}
+
+impl From<&str> for AgentBindingEnv {
+    fn from(name: &str) -> Self {
+        Self::Name(name.to_owned())
+    }
 }
 
 impl AgentProfile {
@@ -701,6 +719,16 @@ impl AgentProfile {
 }
 
 impl AgentBindingProfile {
+    /// The variables that hold this binding's placeholder. Empty only for
+    /// `env = []`, which validation rejects.
+    pub fn env_names<'a>(&'a self, binding_name: &'a str) -> Vec<&'a str> {
+        match &self.env {
+            None => vec![binding_name],
+            Some(AgentBindingEnv::Name(name)) => vec![name],
+            Some(AgentBindingEnv::Names(names)) => names.iter().map(String::as_str).collect(),
+        }
+    }
+
     /// The secret this binding reads: `NAME` from the profile's own vault, or `vault/NAME`.
     pub fn source<'a>(&'a self, binding_name: &'a str) -> SecretSource<'a> {
         SecretSource::parse(self.from.as_deref().unwrap_or(binding_name))
@@ -953,8 +981,33 @@ paths = ["*"]
             .bindings
             .get("GH_TOKEN")
             .expect("GH_TOKEN binding should be parsed");
-        assert_eq!(binding.env.as_deref(), Some("GITHUB_PAT_TOKEN"));
+        assert_eq!(binding.env, Some("GITHUB_PAT_TOKEN".into()));
         assert_eq!(binding.rules.len(), 1);
+    }
+
+    #[test]
+    fn binding_env_is_a_name_or_a_list_and_serializes_as_written() {
+        for (written, json) in [
+            ("env = \"GH_TOKEN\"", serde_json::json!("GH_TOKEN")),
+            (
+                "env = [\"GITHUB_TOKEN\", \"GH_TOKEN\"]",
+                serde_json::json!(["GITHUB_TOKEN", "GH_TOKEN"]),
+            ),
+            ("env = [\"GH_TOKEN\"]", serde_json::json!(["GH_TOKEN"])),
+        ] {
+            let binding: AgentBindingProfile = toml::from_str(written).unwrap();
+            assert_eq!(serde_json::to_value(&binding).unwrap()["env"], json);
+            let toml = toml::to_string(&binding).unwrap();
+            assert!(toml.lines().any(|line| line == written), "{toml}");
+        }
+
+        let error = toml::from_str::<AgentBindingProfile>("env = 3").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("expected a variable name or a list of variable names"),
+            "{error}"
+        );
     }
 
     #[test]

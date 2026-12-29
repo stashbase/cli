@@ -1178,6 +1178,7 @@ async fn proxied_client(
         sandbox_isolated_paths: profile.sandbox.isolated_paths.clone(),
         workspace_extra_paths: profile.workspace.extra_paths.clone(),
         config_env: Default::default(),
+        child_env_names: Default::default(),
         stdio_mcp_servers: Default::default(),
     };
     let proxy = Proxy::start_with_port(secrets, policy, None, None).await?;
@@ -1290,7 +1291,7 @@ async fn remote_proxied_client(
         .collect();
     let child_env = bindings
         .iter()
-        .map(|binding| (binding.name.clone(), binding.name.clone()))
+        .map(|binding| (binding.name.clone(), vec![binding.name.clone()]))
         .collect();
     let secret_policies = server
         .binding
@@ -1357,6 +1358,7 @@ async fn remote_proxied_client(
         sandbox_isolated_paths: profile.sandbox.isolated_paths.clone(),
         workspace_extra_paths: profile.workspace.extra_paths.clone(),
         config_env: Default::default(),
+        child_env_names: Default::default(),
         stdio_mcp_servers: Default::default(),
     };
     let proxy = Proxy::start_remote_with_port(
@@ -2494,7 +2496,7 @@ rules = [
             hosts: Vec::new(),
             rules: Vec::new(),
             from: None,
-            env: Some("GITHUB_PAT_TOKEN".to_owned()),
+            env: Some("GITHUB_PAT_TOKEN".into()),
             placeholder: None,
             header: None,
             value_template: None,

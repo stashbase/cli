@@ -964,6 +964,10 @@ pub struct ProxyPolicy {
     /// environment underneath everything the sandbox sets. Configuration the
     /// agent sees, not what it may do — so not part of the fingerprint.
     pub config_env: BTreeMap<String, String>,
+    /// Local runs: the child variables that get each secret's placeholder,
+    /// keyed like `secret_policies`. A secret without an entry uses its own
+    /// name. Remote runs use `RemoteProxyConfig::child_env` instead.
+    pub child_env_names: HashMap<String, Vec<String>>,
     /// `[mcp_servers]` entries with a `command`, which the run starts for
     /// the agent (see `mcp_stdio`). Their tool rules are in `mcp_rules`.
     pub stdio_mcp_servers: BTreeMap<String, super::mcp_stdio::StdioMcpServerConfig>,
@@ -983,8 +987,8 @@ pub struct RemoteProxyConfig {
     pub proxy_url: String,
     pub session: Arc<RwLock<RemoteProxySessionState>>,
     pub placeholders: HashMap<String, String>,
-    /// Maps a profile binding name to the child environment variable name.
-    pub child_env: HashMap<String, String>,
+    /// Maps a profile binding name to its child environment variable names.
+    pub child_env: HashMap<String, Vec<String>>,
     pub protocol: RemoteProxyProtocol,
     /// Key-ID-specific public CA cached from the session response. It is pinned
     /// for this child run so a later CA rotation cannot overwrite its trust file.
@@ -1113,6 +1117,7 @@ impl ProxyPolicy {
             sandbox_isolated_paths: Vec::new(),
             workspace_extra_paths: Vec::new(),
             config_env: Default::default(),
+            child_env_names: Default::default(),
             stdio_mcp_servers: Default::default(),
         }
     }
@@ -1594,7 +1599,10 @@ impl Proxy {
                 .collect()
         };
         let remote_placeholders = remote.as_ref().map(|remote| remote.placeholders.clone());
-        let remote_child_env = remote.as_ref().map(|remote| remote.child_env.clone());
+        let child_env_names = match &remote {
+            Some(remote) => remote.child_env.clone(),
+            None => policy.child_env_names.clone(),
+        };
         let remote_binding_names = remote_placeholders.as_ref().map(|placeholders| {
             placeholders
                 .iter()
@@ -1707,12 +1715,13 @@ impl Proxy {
             ("STASHBASE_SANDBOX".to_owned(), "1".to_owned()),
         ]);
         for placeholder in state.secrets.keys() {
-            let env_name = child_env_name_for_placeholder(
+            for env_name in child_env_names_for_placeholder(
                 placeholder,
                 remote_binding_names.as_ref(),
-                remote_child_env.as_ref(),
-            );
-            child_env.insert(env_name, placeholder.clone());
+                &child_env_names,
+            ) {
+                child_env.insert(env_name, placeholder.clone());
+            }
         }
         if hook_mode_set {
             child_env.insert(
@@ -1863,19 +1872,19 @@ fn secret_name_from_placeholder(placeholder: &str) -> String {
         .to_owned()
 }
 
-fn child_env_name_for_placeholder(
+fn child_env_names_for_placeholder(
     placeholder: &str,
     remote_binding_names: Option<&HashMap<String, String>>,
-    remote_child_env: Option<&HashMap<String, String>>,
-) -> String {
+    child_env_names: &HashMap<String, Vec<String>>,
+) -> Vec<String> {
     let binding_name = remote_binding_names
         .and_then(|names| names.get(placeholder))
         .cloned()
         .unwrap_or_else(|| secret_name_from_placeholder(placeholder));
-    remote_child_env
-        .and_then(|child_env| child_env.get(&binding_name))
+    child_env_names
+        .get(&binding_name)
         .cloned()
-        .unwrap_or(binding_name)
+        .unwrap_or_else(|| vec![binding_name])
 }
 
 /// Appends the OS trust roots to the child's CA file. Hosts no rule inspects
@@ -5540,6 +5549,7 @@ mod tests {
             sandbox_isolated_paths: Vec::new(),
             workspace_extra_paths: Vec::new(),
             config_env: Default::default(),
+            child_env_names: Default::default(),
             stdio_mcp_servers: Default::default(),
         }
     }
@@ -6087,12 +6097,12 @@ mod tests {
             HashMap::from([(placeholder.to_owned(), "ANTHROPIC_API_KEY".to_owned())]);
         let child_env = HashMap::from([(
             "ANTHROPIC_API_KEY".to_owned(),
-            "ANTHROPIC_API_KEY".to_owned(),
+            vec!["ANTHROPIC_API_KEY".to_owned()],
         )]);
 
         assert_eq!(
-            child_env_name_for_placeholder(placeholder, Some(&binding_names), Some(&child_env)),
-            "ANTHROPIC_API_KEY"
+            child_env_names_for_placeholder(placeholder, Some(&binding_names), &child_env),
+            ["ANTHROPIC_API_KEY"]
         );
     }
 
@@ -6258,6 +6268,7 @@ mod tests {
             sandbox_isolated_paths: Vec::new(),
             workspace_extra_paths: Vec::new(),
             config_env: Default::default(),
+            child_env_names: Default::default(),
             stdio_mcp_servers: Default::default(),
         };
         let proxy = Proxy::start_remote_with_port(remote, policy, None, None)
@@ -6446,6 +6457,7 @@ mod tests {
             sandbox_isolated_paths: Vec::new(),
             workspace_extra_paths: Vec::new(),
             config_env: Default::default(),
+            child_env_names: Default::default(),
             stdio_mcp_servers: Default::default(),
         }
     }
@@ -7284,6 +7296,7 @@ mod tests {
             sandbox_isolated_paths: Vec::new(),
             workspace_extra_paths: Vec::new(),
             config_env: Default::default(),
+            child_env_names: Default::default(),
             stdio_mcp_servers: Default::default(),
         };
 
@@ -7368,6 +7381,7 @@ mod tests {
             sandbox_isolated_paths: Vec::new(),
             workspace_extra_paths: Vec::new(),
             config_env: Default::default(),
+            child_env_names: Default::default(),
             stdio_mcp_servers: Default::default(),
         }
     }
@@ -7615,6 +7629,7 @@ mod tests {
             sandbox_isolated_paths: Vec::new(),
             workspace_extra_paths: Vec::new(),
             config_env: Default::default(),
+            child_env_names: Default::default(),
             stdio_mcp_servers: Default::default(),
         };
         assert!(secret_allows_request(
@@ -8337,6 +8352,7 @@ mod tests {
             sandbox_isolated_paths: Vec::new(),
             workspace_extra_paths: Vec::new(),
             config_env: Default::default(),
+            child_env_names: Default::default(),
             stdio_mcp_servers: Default::default(),
         };
         let proxy = Proxy::start(
@@ -8545,6 +8561,7 @@ mod tests {
             sandbox_isolated_paths: Vec::new(),
             workspace_extra_paths: Vec::new(),
             config_env: Default::default(),
+            child_env_names: Default::default(),
             stdio_mcp_servers: Default::default(),
         };
         let proxy = Proxy::start(
@@ -8606,6 +8623,7 @@ mod tests {
             sandbox_isolated_paths: Vec::new(),
             workspace_extra_paths: Vec::new(),
             config_env: Default::default(),
+            child_env_names: Default::default(),
             stdio_mcp_servers: Default::default(),
         };
 
@@ -8643,6 +8661,7 @@ mod tests {
             sandbox_isolated_paths: Vec::new(),
             workspace_extra_paths: Vec::new(),
             config_env: Default::default(),
+            child_env_names: Default::default(),
             stdio_mcp_servers: Default::default(),
         };
         let state = ProxyState {
@@ -8702,6 +8721,7 @@ mod tests {
             sandbox_isolated_paths: Vec::new(),
             workspace_extra_paths: Vec::new(),
             config_env: Default::default(),
+            child_env_names: Default::default(),
             stdio_mcp_servers: Default::default(),
         };
         let state = ProxyState {
@@ -9113,6 +9133,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_env_name_gets_the_same_placeholder_and_never_the_real_value() {
+        let (address, authorization) = start_backend().await;
+        let policy = ProxyPolicy {
+            secret_policies: HashMap::from([(
+                "GITHUB_TOKEN".to_owned(),
+                SecretHttpPolicy::LegacyHosts(HashSet::from(["127.0.0.1".to_owned()])),
+            )]),
+            allowed_egress_hosts: HashSet::from(["*".to_owned()]),
+            child_env_names: HashMap::from([(
+                "GITHUB_TOKEN".to_owned(),
+                vec!["GITHUB_TOKEN".to_owned(), "GH_TOKEN".to_owned()],
+            )]),
+            ..ProxyPolicy::permissive()
+        };
+        let proxy = Proxy::start(
+            HashMap::from([("GITHUB_TOKEN".to_owned(), "real-token".to_owned())]),
+            policy,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let child_env = proxy.child_env();
+        assert_eq!(child_env["GITHUB_TOKEN"], "**STASHBASE_GITHUB_TOKEN**");
+        assert_eq!(child_env["GH_TOKEN"], child_env["GITHUB_TOKEN"]);
+        assert!(!child_env.values().any(|value| value.contains("real-token")));
+
+        let response = proxy_client(&proxy)
+            .get(format!("http://{address}/"))
+            .header(AUTHORIZATION, format!("Bearer {}", child_env["GH_TOKEN"]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            authorization.await.unwrap().as_deref(),
+            Some("Bearer real-token")
+        );
+        proxy.stop().await;
+    }
+
+    #[tokio::test]
+    async fn remote_run_exposes_the_placeholder_under_every_env_name() {
+        let (address, _host) = start_backend_capturing(HOST).await;
+        let mut remote = remote_test_config(address);
+        remote.placeholders =
+            HashMap::from([("GITHUB".to_owned(), "opaque-placeholder".to_owned())]);
+        remote.child_env = HashMap::from([(
+            "GITHUB".to_owned(),
+            vec!["GITHUB_TOKEN".to_owned(), "GH_TOKEN".to_owned()],
+        )]);
+        let proxy = Proxy::start_remote_with_port(remote, ProxyPolicy::permissive(), None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(proxy.child_env()["GITHUB_TOKEN"], "opaque-placeholder");
+        assert_eq!(proxy.child_env()["GH_TOKEN"], "opaque-placeholder");
+        assert!(!proxy.child_env().contains_key("GITHUB"));
+        proxy.stop().await;
+    }
+
+    #[tokio::test]
     async fn rewrites_a_placeholder_when_the_binding_is_renamed_via_env() {
         // Mirrors an agent profile binding `[secrets.GH_TOKEN]` with
         // `env = "GITHUB_PAT_TOKEN"`: the secret is fetched under the
@@ -9144,6 +9226,7 @@ mod tests {
             sandbox_isolated_paths: Vec::new(),
             workspace_extra_paths: Vec::new(),
             config_env: Default::default(),
+            child_env_names: Default::default(),
             stdio_mcp_servers: Default::default(),
         };
         let proxy = Proxy::start(
@@ -9205,6 +9288,7 @@ mod tests {
             sandbox_isolated_paths: Vec::new(),
             workspace_extra_paths: Vec::new(),
             config_env: Default::default(),
+            child_env_names: Default::default(),
             stdio_mcp_servers: Default::default(),
         };
         let proxy = Proxy::start(
@@ -9739,6 +9823,7 @@ mod tests {
                 sandbox_isolated_paths: Vec::new(),
                 workspace_extra_paths: Vec::new(),
                 config_env: Default::default(),
+                child_env_names: Default::default(),
                 stdio_mcp_servers: Default::default(),
             },
             None,
@@ -9787,6 +9872,7 @@ mod tests {
                 sandbox_isolated_paths: Vec::new(),
                 workspace_extra_paths: Vec::new(),
                 config_env: Default::default(),
+                child_env_names: Default::default(),
                 stdio_mcp_servers: Default::default(),
             },
             None,
@@ -9836,6 +9922,7 @@ mod tests {
                 sandbox_isolated_paths: Vec::new(),
                 workspace_extra_paths: Vec::new(),
                 config_env: Default::default(),
+                child_env_names: Default::default(),
                 stdio_mcp_servers: Default::default(),
             },
             None,

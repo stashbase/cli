@@ -913,7 +913,7 @@ mod tests {
         let profile = parse(&toml);
         assert_eq!(profile.secrets.vault.as_deref(), Some("app-dev"));
         let binding = &profile.secrets.bindings["GITHUB_TOKEN"];
-        assert_eq!(binding.env.as_deref(), Some("GH_TOKEN"));
+        assert_eq!(binding.env, Some("GH_TOKEN".into()));
         assert_eq!(binding.rules[0].methods, vec!["GET", "HEAD"]);
         assert_eq!(binding.rules[0].hosts, vec!["api.github.com"]);
         assert!(profile

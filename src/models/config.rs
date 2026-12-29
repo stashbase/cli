@@ -82,8 +82,8 @@ mod tests {
             Some("GITHUB_TOKEN")
         );
         assert_eq!(
-            profile.secrets.bindings["GH_TOKEN"].env.as_deref(),
-            Some("GH_TOKEN")
+            profile.secrets.bindings["GH_TOKEN"].env,
+            Some("GH_TOKEN".into())
         );
         assert_eq!(
             profile.secrets.bindings["GH_TOKEN"].placeholder.as_deref(),
@@ -228,10 +228,8 @@ mod tests {
         let profile = &parsed;
         assert!(profile.secrets.bindings.is_empty());
         assert_eq!(
-            profile.personal_credentials["LINEAR_API_KEY"]
-                .env
-                .as_deref(),
-            Some("LINEAR_API_KEY")
+            profile.personal_credentials["LINEAR_API_KEY"].env,
+            Some("LINEAR_API_KEY".into())
         );
         assert_eq!(
             profile.personal_credentials["LINEAR_API_KEY"].rules[0].methods,
