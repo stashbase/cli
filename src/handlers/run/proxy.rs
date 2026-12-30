@@ -63,7 +63,7 @@ use uuid::Uuid;
 use crate::{
     handlers::agent::policy::{
         authorize_secret_request, could_allow_with_body, first_unlisted_field,
-        first_unmet_condition, host_matches, normalize_secret_http_policy,
+        first_unmet_condition, host_matches, normalize_host, normalize_secret_http_policy,
         parse_json_with_unique_keys, percent_decode, read_request_body, secret_policy_needs_body,
         RequestBody, SecretAuthorization, SecretAuthorizationDecision, SecretHttpPolicy,
     },
@@ -4180,6 +4180,7 @@ fn authority_is_listener(authority: &str, listen: std::net::SocketAddr) -> bool 
     }
     match host.parse::<std::net::IpAddr>() {
         Ok(ip) => {
+            let ip = ip.to_canonical();
             ip == listen_ip
                 || listen_ip.is_unspecified()
                 || (ip.is_loopback() && listen_ip.is_loopback())
@@ -4258,7 +4259,7 @@ async fn serve_tls_connection(
     authority: String,
     state: ProxyState,
 ) -> Result<()> {
-    let host = authority.split(':').next().unwrap_or(&authority);
+    let host = host_from_authority(&authority);
     let mut params = CertificateParams::new(vec![host.to_owned()])?;
     params.key_usages = vec![
         KeyUsagePurpose::DigitalSignature,
@@ -4330,7 +4331,7 @@ impl ProxyState {
     fn host_allowed_mid_run(&self, host: &str) -> bool {
         self.hosts_allowed_mid_run()
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(host))
+            .any(|allowed| normalize_host(allowed) == normalize_host(host))
     }
 
     fn host_is_denied(&self, host: Option<&str>) -> bool {
@@ -5298,7 +5299,13 @@ fn request_host(request: &Request<Incoming>, connect_authority: Option<&str>) ->
     connect_authority
         .map(host_from_authority)
         .map(str::to_owned)
-        .or_else(|| request.uri().host().map(str::to_owned))
+        // An IPv6 address keeps its URL brackets here.
+        .or_else(|| {
+            request
+                .uri()
+                .host()
+                .map(|host| host.trim_matches(['[', ']']).to_owned())
+        })
         .or_else(|| {
             request
                 .headers()
@@ -5313,15 +5320,8 @@ fn request_host(request: &Request<Incoming>, connect_authority: Option<&str>) ->
 /// names a host other than `host`, the one it is sent to. Ports don't count:
 /// some clients leave them out.
 fn names_another_host<B>(request: &Request<B>, host: Option<&str>) -> bool {
-    let plain = |name: &str| {
-        name.trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .trim_end_matches('.')
-            .to_ascii_lowercase()
-    };
-    let host = host.map(plain);
-    let differs = |name: &str| Some(plain(name)) != host;
+    let host = host.map(normalize_host);
+    let differs = |name: &str| Some(normalize_host(name)) != host;
     request.uri().host().is_some_and(differs)
         || request
             .headers()
@@ -5348,7 +5348,7 @@ fn host_from_authority(authority: &str) -> &str {
 fn normalize_hosts(hosts: HashSet<String>) -> HashSet<String> {
     hosts
         .into_iter()
-        .map(|host| host.trim().trim_end_matches('.').to_ascii_lowercase())
+        .map(|host| normalize_host(&host))
         .collect()
 }
 
@@ -7313,6 +7313,131 @@ mod tests {
             "*.githubcopilot.com",
             "evilgithubcopilot.com"
         ));
+    }
+
+    #[test]
+    fn an_ipv4_address_in_egress_hosts_allows_only_that_address() {
+        let mut policy = ProxyPolicy::permissive();
+        policy.egress_hosts_configured = true;
+        policy.allowed_egress_hosts = HashSet::from(["192.168.1.50".to_owned()]);
+
+        let host = host_from_authority("192.168.1.50:8080");
+        assert!(policy_allows_connect(&policy, host));
+        assert!(policy_allows_egress(&policy, host));
+        for other in ["192.168.1.5", "192.168.1.51", "192.168.1.50.example.com"] {
+            assert!(!policy_allows_connect(&policy, other), "{other}");
+            assert!(!policy_allows_egress(&policy, other), "{other}");
+        }
+    }
+
+    #[test]
+    fn ipv6_addresses_match_in_any_spelling() {
+        for host in ["fd12::1", "FD12:0:0::1", "[fd12::1]"] {
+            assert!(host_matches("fd12::1", host), "{host}");
+            assert!(host_matches(host, "fd12::1"), "{host}");
+        }
+        assert!(!host_matches("fd12::1", "fd12::11"));
+        // The same machine as the IPv4 address, so `deny_hosts` must cover it.
+        assert!(host_matches("10.0.0.5", "::ffff:10.0.0.5"));
+        assert!(host_matches("10.0.0.5", "::ffff:a00:5"));
+    }
+
+    /// HTTPS to a secret's IPv6 host: the client must accept the temporary
+    /// certificate, and only a request with the secret goes on to the server.
+    #[tokio::test]
+    async fn https_to_an_ipv6_secret_host_is_intercepted() {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            eprintln!("skipped: no IPv6 loopback");
+            return;
+        };
+        let address = listener.local_addr().unwrap();
+        // Nothing listens there, so a request let through ends in a 502.
+        drop(listener);
+        let mut policy = ProxyPolicy::permissive();
+        policy.egress_hosts_configured = true;
+        policy.strict_deny = true;
+        policy.secret_policies.insert(
+            "TOKEN".to_owned(),
+            SecretHttpPolicy::LegacyHosts(HashSet::from(["0:0::1".to_owned()])),
+        );
+        let proxy = Proxy::start(
+            HashMap::from([("TOKEN".to_owned(), "real-token".to_owned())]),
+            policy,
+            None,
+        )
+        .await
+        .unwrap();
+        let bundle = fs::read(&proxy.child_env()["SSL_CERT_FILE"]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(CertificateDer::pem_slice_iter(&bundle).flatten());
+        let connector = TlsConnector::from(Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ));
+        for (header, expected) in [
+            ("", "403"),
+            ("Authorization: Bearer **STASHBASE_TOKEN**\r\n", "502"),
+        ] {
+            let (stream, status) = raw_connect(&proxy, &address.to_string()).await;
+            assert!(status.contains("200"), "{status}");
+            let mut stream = connector
+                .connect(ServerName::try_from("::1").unwrap(), stream)
+                .await
+                .expect("the certificate must be valid for the IPv6 address");
+            let request = format!("GET / HTTP/1.1\r\nHost: {address}\r\n{header}\r\n");
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = [0; 512];
+            let read = timeout(Duration::from_secs(5), stream.read(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            let response = String::from_utf8_lossy(&response[..read]).into_owned();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {expected}")),
+                "{response}"
+            );
+        }
+        proxy.stop().await;
+    }
+
+    /// Plain HTTP and a tunnel to a server on `::1`.
+    #[tokio::test]
+    async fn an_ipv6_address_is_reached_only_when_allowed() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            eprintln!("skipped: no IPv6 loopback");
+            return;
+        };
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let service = service_fn(|_: Request<Incoming>| async {
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                });
+                tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(stream), service));
+            }
+        });
+        for (egress, denied, expected) in [
+            ("0:0::1", None, "200"),
+            ("fd12::1", None, "403"),
+            ("*", Some("0:0::1"), "403"),
+        ] {
+            let mut policy = ProxyPolicy::permissive();
+            policy.egress_hosts_configured = true;
+            policy.allowed_egress_hosts = HashSet::from([egress.to_owned()]);
+            policy.denied_hosts = denied.into_iter().map(str::to_owned).collect();
+            let proxy = Proxy::start(HashMap::new(), policy, None).await.unwrap();
+            let (_, status) = raw_connect(&proxy, &address.to_string()).await;
+            assert!(status.contains(expected), "CONNECT {egress}: {status}");
+            let response = proxy_client(&proxy)
+                .get(format!("http://{address}/"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_str(), expected, "GET {egress}");
+            proxy.stop().await;
+        }
     }
 
     fn rule(effect: AgentHttpRuleEffect, methods: &[&str], paths: &[&str]) -> AgentHttpRule {

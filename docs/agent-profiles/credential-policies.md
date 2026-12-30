@@ -29,7 +29,7 @@ paths = ["/v1/*"]
 
 Rules use these primitives:
 - **`effect`**: `"allow"` or `"deny"`
-- **`hosts`**: List of exact hosts or wildcard subdomains
+- **`hosts`**: List of exact hosts or wildcard subdomains. For a service without a hostname, use its [IP address](../agent-profiles.md#edge-case-ip-addresses)
 - **`methods`**: HTTP methods in uppercase (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, etc.)
 - **`paths`**: URL paths with `*` matching any sequence of path characters; query strings are ignored
 

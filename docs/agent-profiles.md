@@ -298,6 +298,18 @@ deny_hosts = ["api.stashbase.dev"]
 
 An allowed hostname can't be used to reach your own machine: if it resolves to a loopback, link-local or cloud metadata address, the proxy refuses the request (`address_denied` in the audit log) unless the profile allows that address too. For a local service behind a custom name, list both: `egress_hosts = ["myapp.test", "127.0.0.1"]`. Profiles with `"*"` already allow every address. An IP address in `deny_hosts` is also blocked when a hostname resolves to it. Private network addresses aren't restricted, and with `--remote` the check covers only the connections made from your machine.
 
+#### Edge case: IP addresses
+
+If a service has no hostname, such as a dev VM on your network, list its exact IPv4 or IPv6 address:
+
+```toml
+egress_hosts = ["api.anthropic.com", "192.168.1.50", "fd12:3456::1"]
+```
+
+This allows every port on that address. It works in `deny_hosts` and credential rule `hosts` too. Write IPv6 addresses without brackets; they don't work with `--remote` yet, including in an MCP server's URL (where they do need brackets). Ranges (`192.168.1.0/24`) aren't supported. HTTPS works only if the server's certificate covers the IP address, so prefer a hostname when there is one.
+
+Over plain HTTP, a secret bound to an IP address is sent unencrypted from the proxy to the server, so do that only on a network you trust.
+
 ### Credentials your tools hold themselves
 
 The proxy recognizes a credential only by its Stashbase placeholder. Any other credential a tool uses is forwarded like a request without one: wherever `egress_hosts` allows the host (everywhere with `"*"`), with no secret rules and no secret named in the audit log. Where such credentials come from:
