@@ -308,6 +308,8 @@ egress_hosts = ["api.anthropic.com", "192.168.1.50", "fd12:3456::1"]
 
 This allows every port on that address. It works in `deny_hosts` and credential rule `hosts` too. Write IPv6 addresses without brackets; they don't work with `--remote` yet, including in an MCP server's URL (where they do need brackets). Ranges (`192.168.1.0/24`) aren't supported. HTTPS works only if the server's certificate covers the IP address, so prefer a hostname when there is one.
 
+Over plain HTTP, a secret bound to an IP address is sent unencrypted from the proxy to the server, so do that only on a network you trust.
+
 ### Credentials your tools hold themselves
 
 The proxy recognizes a credential only by its Stashbase placeholder. Any other credential a tool uses is forwarded like a request without one: wherever `egress_hosts` allows the host (everywhere with `"*"`), with no secret rules and no secret named in the audit log. Where such credentials come from:
