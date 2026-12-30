@@ -7342,6 +7342,66 @@ mod tests {
         assert!(host_matches("10.0.0.5", "::ffff:a00:5"));
     }
 
+    /// HTTPS to a secret's IPv6 host: the client must accept the temporary
+    /// certificate, and only a request with the secret goes on to the server.
+    #[tokio::test]
+    async fn https_to_an_ipv6_secret_host_is_intercepted() {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            eprintln!("skipped: no IPv6 loopback");
+            return;
+        };
+        let address = listener.local_addr().unwrap();
+        // Nothing listens there, so a request let through ends in a 502.
+        drop(listener);
+        let mut policy = ProxyPolicy::permissive();
+        policy.egress_hosts_configured = true;
+        policy.strict_deny = true;
+        policy.secret_policies.insert(
+            "TOKEN".to_owned(),
+            SecretHttpPolicy::LegacyHosts(HashSet::from(["0:0::1".to_owned()])),
+        );
+        let proxy = Proxy::start(
+            HashMap::from([("TOKEN".to_owned(), "real-token".to_owned())]),
+            policy,
+            None,
+        )
+        .await
+        .unwrap();
+        let bundle = fs::read(&proxy.child_env()["SSL_CERT_FILE"]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(CertificateDer::pem_slice_iter(&bundle).flatten());
+        let connector = TlsConnector::from(Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ));
+        for (header, expected) in [
+            ("", "403"),
+            ("Authorization: Bearer **STASHBASE_TOKEN**\r\n", "502"),
+        ] {
+            let (stream, status) = raw_connect(&proxy, &address.to_string()).await;
+            assert!(status.contains("200"), "{status}");
+            let mut stream = connector
+                .connect(ServerName::try_from("::1").unwrap(), stream)
+                .await
+                .expect("the certificate must be valid for the IPv6 address");
+            let request = format!("GET / HTTP/1.1\r\nHost: {address}\r\n{header}\r\n");
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = [0; 512];
+            let read = timeout(Duration::from_secs(5), stream.read(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            let response = String::from_utf8_lossy(&response[..read]).into_owned();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {expected}")),
+                "{response}"
+            );
+        }
+        proxy.stop().await;
+    }
+
     /// Plain HTTP and a tunnel to a server on `::1`.
     #[tokio::test]
     async fn an_ipv6_address_is_reached_only_when_allowed() {

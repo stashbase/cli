@@ -306,7 +306,7 @@ If a service has no hostname, such as a dev VM on your network, list its exact I
 egress_hosts = ["api.anthropic.com", "192.168.1.50", "fd12:3456::1"]
 ```
 
-This allows every port on that address. It works in `deny_hosts` and credential rule `hosts` too. Write IPv6 addresses without brackets; they don't work with `--remote` yet. Ranges (`192.168.1.0/24`) aren't supported. HTTPS works only if the server's certificate covers the IP address, so prefer a hostname when there is one.
+This allows every port on that address. It works in `deny_hosts` and credential rule `hosts` too. Write IPv6 addresses without brackets; they don't work with `--remote` yet, including in an MCP server's URL (where they do need brackets). Ranges (`192.168.1.0/24`) aren't supported. HTTPS works only if the server's certificate covers the IP address, so prefer a hostname when there is one.
 
 ### Credentials your tools hold themselves
 

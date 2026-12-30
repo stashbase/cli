@@ -322,9 +322,9 @@ fn validate_runtime_requirements(profile: &AgentProfile) -> Vec<Check> {
 pub(crate) const REMOTE_IPV6_UNSUPPORTED: &str =
     "IPv6 addresses aren't supported with --remote yet";
 
-/// The first IPv6 address among the profile's hosts. The remote Agent Proxy
+/// The first IPv6 address among the profile's hosts and MCP server URLs. The remote Agent Proxy
 /// doesn't match them yet, and a deny rule it ignored would be unsafe.
-pub(crate) fn remote_ipv6_host(profile: &AgentProfile) -> Option<&str> {
+pub(crate) fn remote_ipv6_host(profile: &AgentProfile) -> Option<String> {
     let secrets = profile
         .secrets
         .bindings
@@ -341,7 +341,11 @@ pub(crate) fn remote_ipv6_host(profile: &AgentProfile) -> Option<&str> {
                 .iter()
                 .chain(secret.rules.iter().flat_map(|rule| rule.hosts.iter()))
         }))
-        .map(String::as_str)
+        .cloned()
+        .chain(profile.mcp_servers.values().filter_map(|server| {
+            let url = reqwest::Url::parse(server.url.as_deref()?).ok()?;
+            Some(url.host_str()?.trim_matches(['[', ']']).to_owned())
+        }))
         .find(|host| host.parse::<std::net::Ipv6Addr>().is_ok())
 }
 
@@ -1953,7 +1957,13 @@ mod tests {
         let profile = |toml: &str| toml::from_str::<AgentProfile>(toml).unwrap();
         assert_eq!(
             remote_ipv6_host(&profile("deny_hosts = [\"10.0.0.5\", \"fd12::1\"]")),
-            Some("fd12::1")
+            Some("fd12::1".to_owned())
+        );
+        assert_eq!(
+            remote_ipv6_host(&profile(
+                "[mcp_servers.dev]\nurl = \"http://[fd12::2]:8080/mcp\""
+            )),
+            Some("fd12::2".to_owned())
         );
         assert_eq!(
             remote_ipv6_host(&profile("egress_hosts = [\"10.0.0.5\", \"a.com\"]")),
