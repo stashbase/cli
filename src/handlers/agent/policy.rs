@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::net::IpAddr;
 
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
@@ -297,7 +298,8 @@ pub fn matching_rule_indices(
 }
 
 pub fn host_matches(allowed: &str, host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let allowed = normalize_host(allowed);
+    let host = normalize_host(host);
     match allowed.strip_prefix("*.") {
         Some(suffix) => host != suffix && host.ends_with(&format!(".{suffix}")),
         None => allowed == host,
@@ -305,11 +307,21 @@ pub fn host_matches(allowed: &str, host: &str) -> bool {
 }
 
 pub fn configured_host_matches(allowed: &str, host: &str) -> bool {
-    host_matches(&normalize_host(allowed), host)
+    host_matches(allowed, host)
 }
 
-fn normalize_host(host: &str) -> String {
-    host.trim().trim_end_matches('.').to_ascii_lowercase()
+/// One spelling per host. IPv6 addresses have many (`fd12:0::1`, `[FD12::1]`),
+/// and an IPv4-mapped one (`::ffff:10.0.0.5`) reaches the IPv4 address itself.
+pub(crate) fn normalize_host(host: &str) -> String {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let address = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(&host);
+    match address.parse::<IpAddr>() {
+        Ok(ip) => ip.to_canonical().to_string(),
+        Err(_) => host,
+    }
 }
 
 pub(crate) fn normalize_path_pattern(pattern: &str) -> String {

@@ -18,7 +18,7 @@ use serde::Serialize;
 use crate::{
     cmd::agent::{AgentProfileSource, AgentValidateCommand},
     config::config,
-    handlers::agent::env_check,
+    handlers::agent::{env_check, policy::normalize_host},
     models::agent::{
         AgentBindingEnv, AgentFieldCondition, AgentHttpRule, AgentHttpRuleEffect,
         AgentMcpEnvBinding, AgentMcpEnvValue, AgentMcpServer, AgentMcpTransport, AgentProfile,
@@ -319,8 +319,40 @@ fn validate_runtime_requirements(profile: &AgentProfile) -> Vec<Check> {
     checks
 }
 
+pub(crate) const REMOTE_IPV6_UNSUPPORTED: &str =
+    "IPv6 addresses aren't supported with --remote yet";
+
+/// The first IPv6 address among the profile's hosts. The remote Agent Proxy
+/// doesn't match them yet, and a deny rule it ignored would be unsafe.
+pub(crate) fn remote_ipv6_host(profile: &AgentProfile) -> Option<&str> {
+    let secrets = profile
+        .secrets
+        .bindings
+        .values()
+        .chain(profile.personal_credentials.values());
+    profile
+        .egress_hosts
+        .iter()
+        .chain(profile.deny_hosts.iter())
+        .flatten()
+        .chain(secrets.flat_map(|secret| {
+            secret
+                .hosts
+                .iter()
+                .chain(secret.rules.iter().flat_map(|rule| rule.hosts.iter()))
+        }))
+        .map(String::as_str)
+        .find(|host| host.parse::<std::net::Ipv6Addr>().is_ok())
+}
+
 fn validate_remote_profile(profile: &AgentProfile) -> Vec<Check> {
     let mut checks = Vec::new();
+    if let Some(host) = remote_ipv6_host(profile) {
+        checks.push(fail(
+            "Remote session hosts",
+            format!("{REMOTE_IPV6_UNSUPPORTED}: '{host}'."),
+        ));
+    }
     let has_secret_bindings = !profile.secrets.bindings.is_empty();
     if profile.file.is_some()
         || (profile.secrets.bindings.is_empty() && profile.personal_credentials.is_empty())
@@ -624,7 +656,7 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
         for host in &secret.hosts {
             if let Err(reason) = validate_host(host, false) {
                 checks.push(fail(format!("Secret '{target}' host"), reason));
-            } else if !seen_hosts.insert(host.trim().trim_end_matches('.').to_ascii_lowercase()) {
+            } else if !seen_hosts.insert(normalize_host(host)) {
                 checks.push(warn(
                     format!("Secret '{target}' host"),
                     format!("Duplicate destination host '{host}'."),
@@ -723,7 +755,7 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
                 "Egress host",
                 "'*' allows non-credential traffic to every destination.".to_owned(),
             ));
-        } else if !seen_egress.insert(host.trim().trim_end_matches('.').to_ascii_lowercase()) {
+        } else if !seen_egress.insert(normalize_host(host)) {
             checks.push(warn(
                 "Egress host",
                 format!("Duplicate egress host '{host}'."),
@@ -740,7 +772,7 @@ fn validate_profile(profile: &AgentProfile) -> Vec<Check> {
                 "Denied host",
                 "'*' blocks every destination, including configured secret hosts.".to_owned(),
             ));
-        } else if !seen_denied.insert(host.trim().trim_end_matches('.').to_ascii_lowercase()) {
+        } else if !seen_denied.insert(normalize_host(host)) {
             checks.push(warn(
                 "Denied host",
                 format!("Duplicate denied host '{host}'."),
@@ -1453,8 +1485,8 @@ fn rule_covers(broad: &AgentHttpRule, narrow: &AgentHttpRule) -> bool {
 }
 
 fn host_pattern_covers(denied: &str, allowed: &str) -> bool {
-    let denied = denied.trim().trim_end_matches('.').to_ascii_lowercase();
-    let allowed = allowed.trim().trim_end_matches('.').to_ascii_lowercase();
+    let denied = normalize_host(denied);
+    let allowed = normalize_host(allowed);
     if denied == allowed {
         return true;
     }
@@ -1525,13 +1557,16 @@ fn validate_host(host: &str, allow_all: bool) -> std::result::Result<(), String>
             "'*' is allowed only in egress_hosts or deny_hosts, never for a secret.".to_owned()
         });
     }
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
     let host = host.trim_end_matches('.');
     let host = host.strip_prefix("*.").unwrap_or(host);
     if host.is_empty() || host.contains(['/', ':', '@']) {
-        return Err("Use a hostname or '*.example.com', without a URL, port, or path.".to_owned());
-    }
-    if host.parse::<IpAddr>().is_ok() {
-        return Ok(());
+        return Err(
+            "Use a hostname, '*.example.com' or an IP address, without a URL, port, path, or brackets."
+                .to_owned(),
+        );
     }
     if host.split('.').all(valid_host_label) {
         Ok(())
@@ -1905,6 +1940,25 @@ mod tests {
         assert!(validate_host("api.github.com", false).is_ok());
         assert!(validate_host("*.githubcopilot.com", false).is_ok());
         assert!(validate_host("127.0.0.1", false).is_ok());
+        assert!(validate_host("192.168.1.50", true).is_ok());
+        assert!(validate_host("192.168.1.0/24", true).is_err());
+        assert!(validate_host("fd12:3456::1", false).is_ok());
+        for bad in ["[fd12::1]", "[fd12::1]:443", "fd12::/16", "*.fd12::1"] {
+            assert!(validate_host(bad, true).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn remote_sessions_reject_ipv6_hosts() {
+        let profile = |toml: &str| toml::from_str::<AgentProfile>(toml).unwrap();
+        assert_eq!(
+            remote_ipv6_host(&profile("deny_hosts = [\"10.0.0.5\", \"fd12::1\"]")),
+            Some("fd12::1")
+        );
+        assert_eq!(
+            remote_ipv6_host(&profile("egress_hosts = [\"10.0.0.5\", \"a.com\"]")),
+            None
+        );
     }
 
     #[test]

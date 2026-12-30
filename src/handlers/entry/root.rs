@@ -1472,6 +1472,14 @@ pub async fn handle_cli(args: Cli) -> Exit {
                         {
                             anyhow::bail!("--remote requires Stashbase-managed secret or personal credential bindings and does not support local-file or egress-only profiles.");
                         }
+                        if let Some(host) =
+                            crate::handlers::agent::validate::remote_ipv6_host(&profile)
+                        {
+                            anyhow::bail!(
+                                "{}: '{host}'.",
+                                crate::handlers::agent::validate::REMOTE_IPV6_UNSUPPORTED
+                            );
+                        }
                         let (project, environment) = if profile.secrets.bindings.is_empty() {
                             (None, None)
                         } else {
