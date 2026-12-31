@@ -66,19 +66,12 @@ impl SecretArgs {
         let root_scope = self.scope.as_ref();
         let subcommand_scope = self.subcommand.get_scope();
 
-        // Check if scope is provided for commands that don't support it
-        if subcommand_scope.is_none() && root_scope.is_some() {
+        if root_scope.is_some() && !self.subcommand.supports_scope() {
             return Err(InputValidationError::CmdArgs(
                 crate::models::validation::CmdArgInputValidationError::ScopeNotSupportedForCommand,
             ));
         }
 
-        // For commands that don't support scope, return default workspace scope
-        if subcommand_scope.is_none() {
-            return Ok(Scope::Workspace);
-        }
-
-        // Use the validation function for commands that do support scope
         let resolved_scope = try_get_scope(root_scope, subcommand_scope)?;
         ensure_no_vault_with_vault_scope(
             resolved_scope.as_ref(),
@@ -123,6 +116,27 @@ impl SecretSubcommand {
             SecretSubcommand::Push(_) | SecretSubcommand::Pull(_) => (None, None),
         }
     }
+
+    /// Whether `--scope` can be given before this subcommand.
+    fn supports_scope(&self) -> bool {
+        match self {
+            SecretSubcommand::List(_)
+            | SecretSubcommand::Get(_)
+            | SecretSubcommand::Upsert(_)
+            | SecretSubcommand::Create(_)
+            | SecretSubcommand::Update(_)
+            | SecretSubcommand::Upload(_)
+            | SecretSubcommand::Delete(_)
+            | SecretSubcommand::Metadata(_) => true,
+            // push/pull take their own --scope, after the subcommand
+            SecretSubcommand::Search(_)
+            | SecretSubcommand::Diff(_)
+            | SecretSubcommand::Schema(_)
+            | SecretSubcommand::Push(_)
+            | SecretSubcommand::Pull(_) => false,
+        }
+    }
+
     pub fn get_scope(&self) -> Option<&Scope> {
         match self {
             SecretSubcommand::List(l) => l.scope_args.scope.as_ref(),
@@ -507,4 +521,99 @@ pub struct GetSecretMetadata {
     /// Output format
     #[arg(value_enum, short = 'f', long = "format")]
     pub format: Option<SecretsOutputFormat>,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::models::validation::CmdArgInputValidationError;
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: SecretArgs,
+    }
+
+    fn scope_of(args: &[&str]) -> Result<Scope, InputValidationError> {
+        TestCli::try_parse_from(std::iter::once("secrets").chain(args.iter().copied()))
+            .unwrap()
+            .args
+            .get_scope()
+    }
+
+    const SCOPED_COMMANDS: &[&[&str]] = &[
+        &["list"],
+        &["get", "A"],
+        &["upsert", "A=1"],
+        &["create", "A=1"],
+        &["update"],
+        &["upload", ".env"],
+        &["delete", "A"],
+        &["metadata", "list"],
+        &["metadata", "get", "A"],
+    ];
+
+    #[test]
+    fn scope_works_before_and_after_the_subcommand() {
+        for command in SCOPED_COMMANDS {
+            let before = [&["--scope=vault"], *command].concat();
+            let after = [*command, &["--scope=vault"]].concat();
+
+            assert_eq!(scope_of(&before).unwrap(), Scope::Vault, "{before:?}");
+            assert_eq!(scope_of(&after).unwrap(), Scope::Vault, "{after:?}");
+            assert_eq!(scope_of(command).unwrap(), Scope::Workspace, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn scope_given_twice_is_rejected() {
+        assert!(matches!(
+            scope_of(&["--scope=vault", "list", "--scope=vault"]),
+            Err(InputValidationError::CmdArgs(
+                CmdArgInputValidationError::DuplicateScope
+            ))
+        ));
+    }
+
+    #[test]
+    fn root_vault_scope_conflicts_with_vault() {
+        for args in [
+            ["--scope=vault", "--vault=api", "list"],
+            ["--scope=vault", "list", "--vault=api"],
+        ] {
+            assert!(matches!(
+                scope_of(&args),
+                Err(InputValidationError::CmdArgs(
+                    CmdArgInputValidationError::ConflictingScopeAndProjectEnvironment
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn root_scope_is_rejected_for_commands_without_scope() {
+        let commands: [&[&str]; 5] = [
+            &["search", "--name", "A"],
+            &["diff", ".env"],
+            &["schema", "pull"],
+            &["push"],
+            &["pull"],
+        ];
+
+        for command in commands {
+            let args = [&["--scope=vault"], command].concat();
+
+            assert!(
+                matches!(
+                    scope_of(&args),
+                    Err(InputValidationError::CmdArgs(
+                        CmdArgInputValidationError::ScopeNotSupportedForCommand
+                    ))
+                ),
+                "{args:?}"
+            );
+        }
+    }
 }
