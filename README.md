@@ -216,6 +216,8 @@ stashbase sandboxes connect <ID>   # go back to a running agent
 git fetch sandbox                  # get its commits
 ```
 
+The profile can't use a local `file`, so keep its keys in a [vault](#secrets-and-teams). If it uses the Docker sandbox, add `--docker-sandbox=false`.
+
 See [Cloud sandboxes](docs/cloud-sandboxes.md).
 
 ### Remote sessions
