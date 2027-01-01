@@ -91,16 +91,18 @@ Rather start from an example? Copy a profile from [stashbase/agent-profiles](htt
 
 ## What You Control
 
-A profile is a TOML file in your repository (`.stashbase/agents/<name>.toml`), or a global one you can use from any directory. Check your changes with `stashbase agent validate --profile <name>`.
+One profile, a TOML file in your repository or a global one, sets what an agent can use:
 
-### Credentials
+- **Credentials:** the agent gets a placeholder, and the [Agent Proxy](docs/agent-proxy.md) adds the real key only to requests that match your rules.
+- **APIs:** allow requests by host, method, path or [request body](docs/agent-profiles/request-conditions.md).
+- **MCP tools:** choose which tools the agent sees. Calls to any others are refused.
+- **Network:** only the hosts you list are reachable, including for connections that try to go around the proxy.
+- **Files:** hide `.env`, SSH keys and cloud logins, or make folders read-only.
+- **Package installs:** [check npm packages](docs/dependency-hooks.md) before the agent installs them. Needs an account.
+
+For example, this GitHub token can only read from `my-org`:
 
 ```toml
-file = "/Users/you/.secrets/agent.env"   # keep it outside the project
-
-[filesystem]
-deny_read = ["~/.secrets"]
-
 [secrets.GH_TOKEN]
 [[secrets.GH_TOKEN.rules]]
 effect = "allow"
@@ -109,55 +111,7 @@ methods = ["GET"]
 paths = ["/repos/my-org/*"]
 ```
 
-The agent gets a placeholder. The [Agent Proxy](docs/agent-proxy.md) swaps in the real token only for requests that match the rules, so this one can read from `my-org` and nothing else. With an account, the values can come from [a shared vault](#secrets-and-teams) instead of a file.
-
-### MCP tools
-
-```toml
-[mcp_servers.linear]
-url = "https://mcp.linear.app/mcp"
-binding = "LINEAR_API_KEY"
-allow_tools = ["ListIssues", "ListTeams"]
-
-[secrets.LINEAR_API_KEY]
-[[secrets.LINEAR_API_KEY.rules]]
-effect = "allow"
-hosts = ["mcp.linear.app"]
-methods = ["GET", "POST"]
-paths = ["/mcp"]
-```
-
-The agent doesn't see tools you haven't allowed, and calls to them are refused. This works for [local stdio servers](docs/agent-profiles.md#stdio-servers) too.
-
-### Network
-
-```toml
-egress_hosts = ["api.anthropic.com", "platform.claude.com", "registry.npmjs.org"]
-```
-
-Everything else is blocked, including connections that try to go around the proxy.
-
-### Files
-
-```toml
-[filesystem]
-deny_read = ["**/.env*", "~/.ssh", "~/.aws"]
-deny_write = [".git"]
-```
-
-With Docker, the agent sees only the folder you start it in and any [extra folders](docs/agent-profiles.md#extra-folders) you list.
-
-### Package installs
-
-Block suspicious npm, Bun, pnpm and Yarn packages before Claude Code, Codex or Cursor installs them:
-
-```bash
-stashbase agent hooks deps install claude
-```
-
-Inside `agent run`, also add `allow_hooks = ["dependency_check"]` to the profile. The check needs an account. See [Dependency hooks](docs/dependency-hooks.md).
-
-**More:** [all profile settings](docs/agent-profiles.md) · [rules on request bodies](docs/agent-profiles/request-conditions.md) · [integration examples](docs/agent-profiles/integrations.md)
+See [all profile settings](docs/agent-profiles.md), [integration examples](docs/agent-profiles/integrations.md) and [ready-made profiles](https://github.com/stashbase/agent-profiles).
 
 ## Where Agents Run
 
