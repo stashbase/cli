@@ -20,11 +20,13 @@
 
 **Give AI agents access without giving them the keys.**
 
-By default, a coding agent can do anything you can: read your `.env` and SSH keys, call any host, use every login on your machine. Stashbase lets agents work on their own, without losing control. The agent holds a placeholder, and the proxy adds the real key only when your rules allow it.
+Stashbase is an open-source CLI that runs coding agents in a sandbox, with rules for the credentials, APIs, MCP tools and files they can use.
 
-Set the rules once, in a profile, for the APIs, MCP tools and files an agent can use. A sandbox enforces them, and every request is logged. Run the agent on your laptop, a server or in the cloud.
+By default, a coding agent can do anything you can: read your `.env` and SSH keys, call any host, use every login on your machine. With Stashbase, the agent holds a placeholder, and the proxy adds the real key only when your rules allow it.
 
-It's open source, and running agents on your own machine with keys from a local file needs no account. With one, you can keep keys in [vaults shared with your team](#secrets-and-teams).
+Set the rules once, in a profile, and run the agent on your laptop, a server or in the cloud. Every request is logged.
+
+Running agents on your own machine with keys from a local file needs no account. With one, you can keep keys in [vaults shared with your team](#secrets-and-teams).
 
 ## Install
 
