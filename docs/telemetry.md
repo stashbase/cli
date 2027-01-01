@@ -7,16 +7,16 @@ people get stuck.
 
 ## What is sent
 
-One event per run of these ten commands only, which show whether people get set up, use
+One event per run of these eleven commands only, which show whether people get set up, use
 their secrets, adopt the scanner, the Docker backend or remote machines, and reach a
-protected agent run: `setup`, `secrets pull`, `secrets push`, `run`, `secrets schema pull`, `scan install`,
+protected agent run: `setup`, `login`, `secrets pull`, `secrets push`, `run`, `secrets schema pull`, `scan install`,
 `agent init`, `agent run`, `agent docker build` and `ssh install`. Every other command sends
 nothing, including the rest of `secrets`, `scan`, `agent docker` and `ssh`.
 
 | Field | Meaning |
 |---|---|
 | `event` | always `cli_command` |
-| `command` | which command ran, one of the nine listed above |
+| `command` | which command ran, one of the eleven listed above |
 | `outcome` | `ok`, `error` or `aborted` |
 | `error_kind` | only on error: `auth`, `network`, `not_found`, `validation` or `other` |
 | `duration_ms` | how long the command took |

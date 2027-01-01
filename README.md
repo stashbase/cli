@@ -18,11 +18,15 @@
   <a href="https://github.com/stashbase/cli/releases">Releases</a>
 </p>
 
-**Run coding agents in a sandbox, with rules for the files, network, credentials and tools they can use.**
+**Give AI agents access without giving them the keys.**
 
-By default, a coding agent can do anything you can: read your `.env` and SSH keys, call any host, use every login on your machine. Stashbase starts Claude Code, Codex, OpenCode and other agents inside a sandbox with one profile that says what they may touch. They can use your credentials without seeing them, and every request they make is logged.
+Stashbase is an open-source CLI that runs coding agents in a sandbox, with rules for the credentials, APIs, MCP tools and files they can use.
 
-It's open source, and running agents on your own machine needs no account.
+By default, a coding agent can do anything you can: read your `.env` and SSH keys, call any host, use every login on your machine. With Stashbase, the agent holds a placeholder, and the proxy adds the real key only when your rules allow it.
+
+Set the rules once, in a profile, and run the agent on your laptop, a server or in the cloud. Every request is logged.
+
+Running agents on your own machine with keys from a local file needs no account. With one, you can keep keys in [vaults shared with your team](#secrets-and-teams).
 
 ## Install
 
@@ -87,6 +91,30 @@ To have it write or change profiles later, add the [Stashbase skills](https://gi
 
 Rather start from an example? Copy a profile from [stashbase/agent-profiles](https://github.com/stashbase/agent-profiles): protect `.env`, packages only, GitHub and Stripe read-only, Linear MCP read-only.
 
+## What You Control
+
+One profile, a TOML file in your repository or a global one, sets what an agent can use:
+
+- **Credentials:** the agent gets a placeholder, and the [Agent Proxy](docs/agent-proxy.md) adds the real key only to requests that match your rules.
+- **APIs:** allow requests by host, method, path or [request body](docs/agent-profiles/request-conditions.md).
+- **MCP tools:** choose which tools the agent sees. Calls to any others are refused.
+- **Network:** only the hosts you list are reachable, including for connections that try to go around the proxy.
+- **Files:** hide `.env`, SSH keys and cloud logins, or make folders read-only.
+- **Package installs:** [check npm packages](docs/dependency-hooks.md) before the agent installs them. Needs an account.
+
+For example, this GitHub token can only read from `my-org`:
+
+```toml
+[secrets.GH_TOKEN]
+[[secrets.GH_TOKEN.rules]]
+effect = "allow"
+hosts = ["api.github.com"]
+methods = ["GET"]
+paths = ["/repos/my-org/*"]
+```
+
+See [all profile settings](docs/agent-profiles.md), [integration examples](docs/agent-profiles/integrations.md) and [ready-made profiles](https://github.com/stashbase/agent-profiles).
+
 ## Where Agents Run
 
 The same profile format works in each place.
@@ -104,7 +132,7 @@ The same profile format works in each place.
 The [stronger sandbox](#threat-model-and-security-boundary): the agent sees only the folder you start it in. Claude Code and Codex are already in the image, and you can use your own.
 
 ```bash
-stashbase agent run --docker-sandbox true --profile coding -- claude
+stashbase agent run --docker-sandbox true --profile claude -- claude
 ```
 
 To make it the default, set `backend = "docker"` under `[sandbox]` in the profile. See [Sandboxing](docs/sandboxing.md#docker-backend).
@@ -114,7 +142,7 @@ To make it the default, set `backend = "docker"` under `[sandbox]` in the profil
 Each agent gets its own git worktree and branch, so they don't touch each other's files or yours:
 
 ```bash
-stashbase agent run --worktree --profile coding -- claude
+stashbase agent run --worktree --profile claude -- claude
 stashbase agent worktrees list
 stashbase agent worktrees merge amber-river-storm   # after you've reviewed the work
 ```
@@ -138,11 +166,13 @@ See [A machine you reach over SSH](docs/ssh.md).
 Run the agent in its own virtual machine in the cloud. Stashbase copies your checkout there, applies the same profile, and the agent keeps working after you close your laptop. Needs an account.
 
 ```bash
-stashbase agent run --cloud --profile coding -- claude
+stashbase agent run --cloud --profile claude -- claude
 stashbase sandboxes list
 stashbase sandboxes connect <ID>   # go back to a running agent
 git fetch sandbox                  # get its commits
 ```
+
+The profile can't use a local `file`, so keep its keys in a [vault](#secrets-and-teams). If it uses the Docker sandbox, add `--docker-sandbox=false`.
 
 See [Cloud sandboxes](docs/cloud-sandboxes.md).
 
@@ -151,80 +181,10 @@ See [Cloud sandboxes](docs/cloud-sandboxes.md).
 The agent runs on your machine, but the credentials stay in Stashbase and never reach it. You can watch or stop the session from the dashboard. Needs an account with an active plan.
 
 ```bash
-stashbase agent run --remote --profile coding -- claude
+stashbase agent run --remote --profile claude -- claude
 ```
 
 See [Remote sessions](docs/remote-sessions.md).
-
-## What You Control
-
-A profile is a TOML file in your repository (`.stashbase/agents/<name>.toml`), or a global one you can use from any directory. Check your changes with `stashbase agent validate --profile <name>`.
-
-### Files
-
-```toml
-[filesystem]
-deny_read = ["**/.env*", "~/.ssh", "~/.aws"]
-deny_write = [".git"]
-```
-
-With Docker, the agent sees only the folder you start it in and any [extra folders](docs/agent-profiles.md#extra-folders) you list.
-
-### Network
-
-```toml
-egress_hosts = ["api.anthropic.com", "platform.claude.com", "registry.npmjs.org"]
-```
-
-Everything else is blocked, including connections that try to go around the proxy.
-
-### Credentials
-
-```toml
-file = "/Users/you/.secrets/agent.env"   # keep it outside the project
-
-[filesystem]
-deny_read = ["~/.secrets"]
-
-[secrets.GH_TOKEN]
-[[secrets.GH_TOKEN.rules]]
-effect = "allow"
-hosts = ["api.github.com"]
-methods = ["GET"]
-paths = ["/repos/my-org/*"]
-```
-
-The agent gets a placeholder. The [Agent Proxy](docs/agent-proxy.md) swaps in the real token only for requests that match the rules, so this one can read from `my-org` and nothing else. With an account, the values can come from [a shared vault](#secrets-and-teams) instead of a file.
-
-### MCP tools
-
-```toml
-[mcp_servers.linear]
-url = "https://mcp.linear.app/mcp"
-binding = "LINEAR_API_KEY"
-allow_tools = ["ListIssues", "ListTeams"]
-
-[secrets.LINEAR_API_KEY]
-[[secrets.LINEAR_API_KEY.rules]]
-effect = "allow"
-hosts = ["mcp.linear.app"]
-methods = ["GET", "POST"]
-paths = ["/mcp"]
-```
-
-The agent doesn't see tools you haven't allowed, and calls to them are refused. This works for [local stdio servers](docs/agent-profiles.md#stdio-servers) too.
-
-### Package installs
-
-Block suspicious npm, Bun, pnpm and Yarn packages before Claude Code, Codex or Cursor installs them:
-
-```bash
-stashbase agent hooks deps install claude
-```
-
-Inside `agent run`, also add `allow_hooks = ["dependency_check"]` to the profile. The check needs an account. See [Dependency hooks](docs/dependency-hooks.md).
-
-**More:** [all profile settings](docs/agent-profiles.md) · [rules on request bodies](docs/agent-profiles/request-conditions.md) · [integration examples](docs/agent-profiles/integrations.md)
 
 ## While It Runs and After
 
@@ -361,7 +321,7 @@ For questions or feedback, contact us at [support@stashbase.dev](mailto:support@
 
 ## Telemetry
 
-The CLI sends privacy-preserving usage telemetry for a small set of commands: setup, login, secrets pull, secrets push, run, secrets schema pull, scan install, and agent init, run and docker build. It never includes
+The CLI sends privacy-preserving usage telemetry for a small set of commands: setup, login, secrets pull, secrets push, run, secrets schema pull, scan install, ssh install, and agent init, run and docker build. It never includes
 commands or arguments, paths, secrets, hosts or policy contents, and is never
 sent from sandboxes or CI. Opt out with `stashbase config telemetry disable`,
 `STASHBASE_TELEMETRY=0` or `DO_NOT_TRACK=1`. See [docs/telemetry.md](docs/telemetry.md).
