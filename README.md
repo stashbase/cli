@@ -18,11 +18,13 @@
   <a href="https://github.com/stashbase/cli/releases">Releases</a>
 </p>
 
-**Run coding agents in a sandbox, with rules for the files, network, credentials and tools they can use.**
+**Give AI agents access without giving them the keys.**
 
-By default, a coding agent can do anything you can: read your `.env` and SSH keys, call any host, use every login on your machine. Stashbase starts Claude Code, Codex, OpenCode and other agents inside a sandbox with one profile that says what they may touch. They can use your credentials without seeing them, and every request they make is logged.
+By default, a coding agent can do anything you can: read your `.env` and SSH keys, call any host, use every login on your machine. Stashbase lets agents work on their own, without losing control. The agent holds a placeholder, and the proxy adds the real key only when your rules allow it.
 
-It's open source, and running agents on your own machine needs no account.
+Set the rules once, in a profile, for the APIs, MCP tools and files an agent can use. A sandbox enforces them, and every request is logged. Run the agent on your laptop, a server or in the cloud.
+
+It's open source, and running agents on your own machine with keys from a local file needs no account. With one, you can keep keys in [vaults shared with your team](#secrets-and-teams).
 
 ## Install
 
@@ -87,96 +89,9 @@ To have it write or change profiles later, add the [Stashbase skills](https://gi
 
 Rather start from an example? Copy a profile from [stashbase/agent-profiles](https://github.com/stashbase/agent-profiles): protect `.env`, packages only, GitHub and Stripe read-only, Linear MCP read-only.
 
-## Where Agents Run
-
-The same profile format works in each place.
-
-| Where | How | Account |
-|---|---|---|
-| **Your machine** | `agent run`, using the sandbox built into macOS or Linux | No |
-| **Docker** | `agent run --docker-sandbox true`, the [stronger sandbox](#threat-model-and-security-boundary) | No |
-| **Separate git worktrees** | `agent run --worktree`, so several agents can work on one repository | No |
-| **Your own server** | [`stashbase ssh`](#your-own-server), over your own SSH setup | No |
-| **Cloud sandbox** | [`agent run --cloud`](#cloud-sandboxes), keeps running after you close your laptop | Yes |
-
-### Docker
-
-The [stronger sandbox](#threat-model-and-security-boundary): the agent sees only the folder you start it in. Claude Code and Codex are already in the image, and you can use your own.
-
-```bash
-stashbase agent run --docker-sandbox true --profile coding -- claude
-```
-
-To make it the default, set `backend = "docker"` under `[sandbox]` in the profile. See [Sandboxing](docs/sandboxing.md#docker-backend).
-
-### Several agents at once
-
-Each agent gets its own git worktree and branch, so they don't touch each other's files or yours:
-
-```bash
-stashbase agent run --worktree --profile coding -- claude
-stashbase agent worktrees list
-stashbase agent worktrees merge amber-river-storm   # after you've reviewed the work
-```
-
-See [Worktrees](docs/sandboxing.md#worktrees).
-
-### Your own server
-
-Install Stashbase on a Linux machine you reach over SSH, then connect. Agents keep running there when you disconnect:
-
-```bash
-stashbase ssh install mybox   # a host from ~/.ssh/config, or user@host
-stashbase ssh setup mybox
-stashbase ssh open mybox
-```
-
-See [A machine you reach over SSH](docs/ssh.md).
-
-### Cloud sandboxes
-
-Run the agent in its own virtual machine in the cloud. Stashbase copies your checkout there, applies the same profile, and the agent keeps working after you close your laptop. Needs an account.
-
-```bash
-stashbase agent run --cloud --profile coding -- claude
-stashbase sandboxes list
-stashbase sandboxes connect <ID>   # go back to a running agent
-git fetch sandbox                  # get its commits
-```
-
-See [Cloud sandboxes](docs/cloud-sandboxes.md).
-
-### Remote sessions
-
-The agent runs on your machine, but the credentials stay in Stashbase and never reach it. You can watch or stop the session from the dashboard. Needs an account with an active plan.
-
-```bash
-stashbase agent run --remote --profile coding -- claude
-```
-
-See [Remote sessions](docs/remote-sessions.md).
-
 ## What You Control
 
 A profile is a TOML file in your repository (`.stashbase/agents/<name>.toml`), or a global one you can use from any directory. Check your changes with `stashbase agent validate --profile <name>`.
-
-### Files
-
-```toml
-[filesystem]
-deny_read = ["**/.env*", "~/.ssh", "~/.aws"]
-deny_write = [".git"]
-```
-
-With Docker, the agent sees only the folder you start it in and any [extra folders](docs/agent-profiles.md#extra-folders) you list.
-
-### Network
-
-```toml
-egress_hosts = ["api.anthropic.com", "platform.claude.com", "registry.npmjs.org"]
-```
-
-Everything else is blocked, including connections that try to go around the proxy.
 
 ### Credentials
 
@@ -214,6 +129,24 @@ paths = ["/mcp"]
 
 The agent doesn't see tools you haven't allowed, and calls to them are refused. This works for [local stdio servers](docs/agent-profiles.md#stdio-servers) too.
 
+### Network
+
+```toml
+egress_hosts = ["api.anthropic.com", "platform.claude.com", "registry.npmjs.org"]
+```
+
+Everything else is blocked, including connections that try to go around the proxy.
+
+### Files
+
+```toml
+[filesystem]
+deny_read = ["**/.env*", "~/.ssh", "~/.aws"]
+deny_write = [".git"]
+```
+
+With Docker, the agent sees only the folder you start it in and any [extra folders](docs/agent-profiles.md#extra-folders) you list.
+
 ### Package installs
 
 Block suspicious npm, Bun, pnpm and Yarn packages before Claude Code, Codex or Cursor installs them:
@@ -225,6 +158,75 @@ stashbase agent hooks deps install claude
 Inside `agent run`, also add `allow_hooks = ["dependency_check"]` to the profile. The check needs an account. See [Dependency hooks](docs/dependency-hooks.md).
 
 **More:** [all profile settings](docs/agent-profiles.md) · [rules on request bodies](docs/agent-profiles/request-conditions.md) · [integration examples](docs/agent-profiles/integrations.md)
+
+## Where Agents Run
+
+The same profile format works in each place.
+
+| Where | How | Account |
+|---|---|---|
+| **Your machine** | `agent run`, using the sandbox built into macOS or Linux | No |
+| **Docker** | `agent run --docker-sandbox true`, the [stronger sandbox](#threat-model-and-security-boundary) | No |
+| **Separate git worktrees** | `agent run --worktree`, so several agents can work on one repository | No |
+| **Your own server** | [`stashbase ssh`](#your-own-server), over your own SSH setup | No |
+| **Cloud sandbox** | [`agent run --cloud`](#cloud-sandboxes), keeps running after you close your laptop | Yes |
+
+### Docker
+
+The [stronger sandbox](#threat-model-and-security-boundary): the agent sees only the folder you start it in. Claude Code and Codex are already in the image, and you can use your own.
+
+```bash
+stashbase agent run --docker-sandbox true --profile claude -- claude
+```
+
+To make it the default, set `backend = "docker"` under `[sandbox]` in the profile. See [Sandboxing](docs/sandboxing.md#docker-backend).
+
+### Several agents at once
+
+Each agent gets its own git worktree and branch, so they don't touch each other's files or yours:
+
+```bash
+stashbase agent run --worktree --profile claude -- claude
+stashbase agent worktrees list
+stashbase agent worktrees merge amber-river-storm   # after you've reviewed the work
+```
+
+See [Worktrees](docs/sandboxing.md#worktrees).
+
+### Your own server
+
+Install Stashbase on a Linux machine you reach over SSH, then connect. Agents keep running there when you disconnect:
+
+```bash
+stashbase ssh install mybox   # a host from ~/.ssh/config, or user@host
+stashbase ssh setup mybox
+stashbase ssh open mybox
+```
+
+See [A machine you reach over SSH](docs/ssh.md).
+
+### Cloud sandboxes
+
+Run the agent in its own virtual machine in the cloud. Stashbase copies your checkout there, applies the same profile, and the agent keeps working after you close your laptop. Needs an account.
+
+```bash
+stashbase agent run --cloud --profile claude -- claude
+stashbase sandboxes list
+stashbase sandboxes connect <ID>   # go back to a running agent
+git fetch sandbox                  # get its commits
+```
+
+See [Cloud sandboxes](docs/cloud-sandboxes.md).
+
+### Remote sessions
+
+The agent runs on your machine, but the credentials stay in Stashbase and never reach it. You can watch or stop the session from the dashboard. Needs an account with an active plan.
+
+```bash
+stashbase agent run --remote --profile claude -- claude
+```
+
+See [Remote sessions](docs/remote-sessions.md).
 
 ## While It Runs and After
 
@@ -361,7 +363,7 @@ For questions or feedback, contact us at [support@stashbase.dev](mailto:support@
 
 ## Telemetry
 
-The CLI sends privacy-preserving usage telemetry for a small set of commands: setup, login, secrets pull, secrets push, run, secrets schema pull, scan install, and agent init, run and docker build. It never includes
+The CLI sends privacy-preserving usage telemetry for a small set of commands: setup, login, secrets pull, secrets push, run, secrets schema pull, scan install, ssh install, and agent init, run and docker build. It never includes
 commands or arguments, paths, secrets, hosts or policy contents, and is never
 sent from sandboxes or CI. Opt out with `stashbase config telemetry disable`,
 `STASHBASE_TELEMETRY=0` or `DO_NOT_TRACK=1`. See [docs/telemetry.md](docs/telemetry.md).
